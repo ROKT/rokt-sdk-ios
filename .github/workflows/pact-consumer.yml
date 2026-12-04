@@ -17,7 +17,9 @@ permissions:
   pull-requests: read # paths-filter lists changed files via the PR files API
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # A PR's newer push cancels its older run. Each push to main/maintenance/* gets
+  # its own group, so every pushed commit publishes the pact Release – Publish checks.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -101,15 +103,19 @@ jobs:
   publish:
     name: Publish to Broker
     needs: [consumer-test, detect-changes]
-    # Push events (main/maintenance/* via on.push.branches) and same-repo
+    # Every push to main/maintenance/* (via on.push.branches), so each pushed
+    # commit has a pact that Release – Publish can check, and same-repo
     # (non-fork) PR pushes with contract changes. Skip Dependabot: its secret
     # store has no pact-publish environment credentials.
     if: |
-      needs.detect-changes.outputs.contract == 'true'
-      && github.actor != 'dependabot[bot]'
+      github.actor != 'dependabot[bot]'
       && (
         github.event_name == 'push'
-        || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        || (
+          github.event_name == 'pull_request'
+          && needs.detect-changes.outputs.contract == 'true'
+          && github.event.pull_request.head.repo.full_name == github.repository
+        )
       )
     runs-on: ubuntu-latest
     environment: pact-publish

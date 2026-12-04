@@ -55,9 +55,42 @@ jobs:
           set -euo pipefail
           echo "version=$(head -n 1 VERSION | tr -d '\r\n ')" >> "$GITHUB_OUTPUT"
 
+  contract-verified:
+    name: Contract verified vs production
+    needs: detect
+    if: needs.detect.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Blocking: refuse to release unless this commit's consumer contract is verified against production. Changes
+    # reach this branch as pushes, so the pull request check in pact-consumer.yml never runs. pact-consumer.yml
+    # publishes every pushed commit's pact in parallel, so the check waits while the broker doesn't know the result.
+    environment: pact-publish
+    steps:
+      - name: Check provider verification
+        env:
+          PACT_BROKER_BASE_URL: ${{ vars.PACT_BROKER_BASE_URL }}
+          PACT_BROKER_USERNAME: ${{ vars.PACT_BROKER_USERNAME }}
+          PACT_BROKER_PASSWORD: ${{ secrets.PACT_BROKER_PASSWORD }}
+          PACT_VERSION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # renovate: datasource=docker depName=pactfoundation/pact-cli
+          PACT_CLI_IMAGE="pactfoundation/pact-cli:1.5.0.4@sha256:4708c3d61157bff90082a483e4ff70541eb66f951eb3e218ea3e80a557abd170"
+          docker run --rm \
+            -e PACT_BROKER_BASE_URL \
+            -e PACT_BROKER_USERNAME \
+            -e PACT_BROKER_PASSWORD \
+            "${PACT_CLI_IMAGE}" \
+            broker can-i-deploy \
+              --pacticipant rokt-sdk-ios \
+              --version "${PACT_VERSION}" \
+              --to-environment production \
+              --retry-while-unknown 60 \
+              --retry-interval 10
+
   create-release:
     name: Create GitHub release (Rokt-Widget)
-    needs: detect
+    needs: [detect, contract-verified]
     if: needs.detect.outputs.release == 'true'
     runs-on: macos-latest
     # Every publishing job needs this one, so a branch the environment does not list is refused
