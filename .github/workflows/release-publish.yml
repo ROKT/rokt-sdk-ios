@@ -110,7 +110,11 @@ jobs:
       - name: Get current version
         id: version-file
         run: |
-          version_from_file=$(head -n 1 VERSION)
+          version_from_file=$(head -n 1 VERSION | tr -d '\r\n ')
+          if [[ ! "$version_from_file" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::VERSION must be a semantic version, got: $version_from_file"
+            exit 1
+          fi
           echo "release-version=$version_from_file" >> $GITHUB_OUTPUT
 
       - name: Get changelog content
@@ -364,14 +368,14 @@ jobs:
           private-key: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: |
-            rokt-docs
+            marketing
           permission-contents: write
           permission-pull-requests: write
 
       - name: Checkout rokt-docs
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ROKT/rokt-docs
+          repository: ROKT/marketing
           token: ${{ steps.generate_token.outputs.token }}
           ref: main
           persist-credentials: false
@@ -383,8 +387,10 @@ jobs:
           path: ./
 
       - name: Move release notes to docs
+        env:
+          RELEASE_VERSION: ${{ needs.create-release.outputs.release_version }}
         run: |
-          mv ${{ needs.create-release.outputs.release_version }}.md changelogs/ios/${{ needs.create-release.outputs.release_version }}.md
+          mv -- "$RELEASE_VERSION.md" "rokt-docs/changelogs/ios/$RELEASE_VERSION.md"
 
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
