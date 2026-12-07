@@ -364,14 +364,15 @@ jobs:
           private-key: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: |
-            rokt-docs
+            marketing
+          # The token clones ROKT/marketing, pushes the release-notes branch and opens its labelled pull request.
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Checkout rokt-docs
+      - name: Checkout marketing
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ROKT/rokt-docs
+          repository: ROKT/marketing
           token: ${{ steps.generate_token.outputs.token }}
           ref: main
           persist-credentials: false
@@ -384,7 +385,7 @@ jobs:
 
       - name: Move release notes to docs
         run: |
-          mv ${{ needs.create-release.outputs.release_version }}.md changelogs/ios/${{ needs.create-release.outputs.release_version }}.md
+          mv ${{ needs.create-release.outputs.release_version }}.md rokt-docs/changelogs/ios/${{ needs.create-release.outputs.release_version }}.md
 
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
@@ -394,6 +395,7 @@ jobs:
           branch: update-ios-sdk-release-notes-${{ needs.create-release.outputs.release_version }}
           title: NOJIRA - Update iOS SDK Release Notes
           base: main
+          add-paths: rokt-docs/changelogs/ios
           body: |
             # Update iOS SDK Release Notes
 
