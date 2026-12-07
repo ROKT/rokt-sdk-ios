@@ -365,7 +365,6 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: |
             marketing
-          # The token clones ROKT/marketing, pushes the release-notes branch and opens its labelled pull request.
           permission-contents: write
           permission-pull-requests: write
 
@@ -385,6 +384,7 @@ jobs:
 
       - name: Move release notes to docs
         run: |
+          mkdir -p rokt-docs/changelogs/ios
           mv ${{ needs.create-release.outputs.release_version }}.md rokt-docs/changelogs/ios/${{ needs.create-release.outputs.release_version }}.md
 
       - name: Create Pull Request
