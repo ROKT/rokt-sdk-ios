@@ -40,10 +40,12 @@ final class TestOffersExecuteWiring: XCTestCase {
         private let data: Data?
         private let status: Int
         private let error: Error?
-        init(data: Data?, status: Int, error: Error? = nil) {
+        private let onRequest: ((RoktHTTPParameters?) -> Void)?
+        init(data: Data?, status: Int, error: Error? = nil, onRequest: ((RoktHTTPParameters?) -> Void)? = nil) {
             self.data = data
             self.status = status
             self.error = error
+            self.onRequest = onRequest
         }
 
         func updateTimeout(timeout: Double) {}
@@ -60,6 +62,7 @@ final class TestOffersExecuteWiring: XCTestCase {
             completionQueue: DispatchQueue,
             completionHandler: ((RoktHTTPRequestResult) -> Void)?
         ) -> URLRequest? {
+            onRequest?(parameters)
             let url = URL(string: urlAddress) ?? URL(string: Environment.Prod.gatewayBaseURL)!
             let result = RoktHTTPRequestResult(
                 httpURLResponse: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil),
@@ -135,7 +138,13 @@ final class TestOffersExecuteWiring: XCTestCase {
         waitUntil({ self.impl.isInitialized }, timeout: 10)
     }
 
-    private func offersOverride(data: Data?, status: Int, error: Error? = nil) -> (String) -> OffersService {
+    private func offersOverride(
+        data: Data?,
+        status: Int,
+        error: Error? = nil,
+        attributeEnrichment: AttributeEnrichment = .shared,
+        onRequest: ((RoktHTTPParameters?) -> Void)? = nil
+    ) -> (String) -> OffersService {
         { tagId in
             OffersService(
                 environment: .Prod,
@@ -143,7 +152,8 @@ final class TestOffersExecuteWiring: XCTestCase {
                 sdkVersion: "5.2.2",
                 layoutSchemaVersion: "2.8",
                 sessionManager: TxnSessionManager(),
-                httpClient: StubHTTPClient(data: data, status: status, error: error),
+                httpClient: StubHTTPClient(data: data, status: status, error: error, onRequest: onRequest),
+                attributeEnrichment: attributeEnrichment,
                 maxRetries: 0,
                 sleep: { _ in }
             )
@@ -255,6 +265,364 @@ final class TestOffersExecuteWiring: XCTestCase {
         XCTAssertEqual(fixture.offersRequests(), 1, "a valid cache must not go back to the network")
         XCTAssertEqual(impl.capturedPayload?.cacheProperties?.generation, fixture.generation)
         XCTAssertEqual(impl.capturedPayload?.cacheProperties?.pluginViewStates, [Self.dismissedState])
+    }
+
+    // MARK: Per-call purchase attributes and cache config
+
+    /// Records the attributes of every offers request body, with no enrichment added, so a test
+    /// can compare them to the attributes the call passed.
+    private func recordOffersRequests() throws -> () -> [[String: String]] {
+        var bodies: [[String: String]] = []
+        impl.makeOffersServiceOverride = offersOverride(
+            data: try renderFixture(),
+            status: 200,
+            attributeEnrichment: AttributeEnrichment(enrichers: []),
+            onRequest: { parameters in
+                bodies.append(parameters?["attributes"] as? [String: String] ?? [:])
+            }
+        )
+        return { bodies }
+    }
+
+    private func executeAndWait(viewName: String,
+                                attributes: [String: String],
+                                config: RoktConfig?) {
+        impl.capturedPayload = nil
+        impl.execute(viewName: viewName, attributes: attributes, config: config)
+        waitUntil({ self.impl.capturedPayload != nil }, timeout: 10)
+    }
+
+    private func waitForCachedResponse(viewName: String, cacheKey: [String: String], cacheDuration: TimeInterval) {
+        waitUntil({
+            ExperienceCacheManager.getCachedExperienceResponse(
+                viewName: viewName, attributes: cacheKey, cacheDuration: cacheDuration
+            ) != nil
+        }, timeout: 60)
+    }
+
+    /// With a fixed cache key, a later call with a different payment type must still reach the
+    /// network and send its own payment type, not be served the response cached for the earlier call.
+    func test_execute_fixedCacheAttributes_newPaymentType_sendsNewValue() throws {
+        initialize(cacheEnabled: true)
+        impl.rendersPlacements = false
+        let bodies = try recordOffersRequests()
+        let viewName = "checkout"
+        let cacheKey = ["region": "US"]
+        let cacheDuration = TimeInterval(300)
+        let config = RoktConfig.Builder()
+            .cacheConfig(RoktConfig.CacheConfig(cacheDuration: cacheDuration, cacheAttributes: cacheKey))
+            .build()
+
+        executeAndWait(viewName: viewName, attributes: ["email": "a@b.com", "paymentType": "card"], config: config)
+        waitForCachedResponse(viewName: viewName,
+                              cacheKey: ["region": "US", "paymentType": "card"],
+                              cacheDuration: cacheDuration)
+
+        executeAndWait(viewName: viewName, attributes: ["email": "a@b.com", "paymentType": "wallet"], config: config)
+
+        XCTAssertEqual(bodies().count, 2, "a call carrying a payment type must not be served from the cache")
+        XCTAssertEqual(bodies().last?["paymentType"], "wallet")
+    }
+
+    /// The control for the test above: without a purchase attribute the same call is still a cache hit.
+    func test_execute_fixedCacheAttributes_noPurchaseAttribute_stillReadsCache() throws {
+        initialize(cacheEnabled: true)
+        impl.rendersPlacements = false
+        let bodies = try recordOffersRequests()
+        let viewName = "checkout"
+        let cacheKey = ["region": "US"]
+        let cacheDuration = TimeInterval(300)
+        let config = RoktConfig.Builder()
+            .cacheConfig(RoktConfig.CacheConfig(cacheDuration: cacheDuration, cacheAttributes: cacheKey))
+            .build()
+
+        executeAndWait(viewName: viewName, attributes: ["email": "a@b.com"], config: config)
+        waitForCachedResponse(viewName: viewName, cacheKey: cacheKey, cacheDuration: cacheDuration)
+
+        executeAndWait(viewName: viewName, attributes: ["email": "c@d.com"], config: config)
+
+        XCTAssertEqual(bodies().count, 1)
+        XCTAssertNotNil(impl.capturedPayload?.cacheProperties)
+    }
+
+    /// With a fixed key, a repeat of the same purchase (or a later call still carrying the same purchase
+    /// attributes) is served from the cache: its key holds the same purchase values.
+    func test_execute_fixedCacheAttributes_samePurchaseAttributes_readsCache() throws {
+        initialize(cacheEnabled: true)
+        impl.rendersPlacements = false
+        let bodies = try recordOffersRequests()
+        let viewName = "checkout"
+        let cacheDuration = TimeInterval(300)
+        let config = RoktConfig.Builder()
+            .cacheConfig(RoktConfig.CacheConfig(cacheDuration: cacheDuration, cacheAttributes: ["region": "US"]))
+            .build()
+        let purchase = ["email": "a@b.com", "paymentType": "card", "orderId": "1"]
+
+        executeAndWait(viewName: viewName, attributes: purchase, config: config)
+        waitForCachedResponse(viewName: viewName,
+                              cacheKey: ["region": "US", "paymentType": "card", "orderId": "1"],
+                              cacheDuration: cacheDuration)
+
+        executeAndWait(viewName: viewName, attributes: purchase, config: config)
+
+        XCTAssertEqual(bodies().count, 1)
+        XCTAssertNotNil(impl.capturedPayload?.cacheProperties)
+    }
+
+    /// With a fixed key, the response fetched for a purchase is cached under that purchase, so a later
+    /// call without purchase attributes is never served it. The cache holds one response at a time, so
+    /// the purchase response replaced the first one and the third call goes back to the network.
+    func test_execute_fixedCacheAttributes_purchaseResponseIsNotServedToLaterCall() throws {
+        initialize(cacheEnabled: true)
+        impl.rendersPlacements = false
+        let bodies = try recordOffersRequests()
+        let viewName = "checkout"
+        let cacheKey = ["region": "US"]
+        let cacheDuration = TimeInterval(300)
+        let config = RoktConfig.Builder()
+            .cacheConfig(RoktConfig.CacheConfig(cacheDuration: cacheDuration, cacheAttributes: cacheKey))
+            .build()
+
+        executeAndWait(viewName: viewName, attributes: ["email": "a@b.com"], config: config)
+        waitForCachedResponse(viewName: viewName, cacheKey: cacheKey, cacheDuration: cacheDuration)
+
+        executeAndWait(viewName: viewName, attributes: ["email": "a@b.com", "paymentType": "card"], config: config)
+        let purchaseGeneration = try XCTUnwrap(impl.capturedPayload?.cacheProperties?.generation)
+        waitForCachedResponse(viewName: viewName,
+                              cacheKey: ["region": "US", "paymentType": "card"],
+                              cacheDuration: cacheDuration)
+
+        executeAndWait(viewName: viewName, attributes: ["email": "a@b.com"], config: config)
+
+        XCTAssertEqual(bodies().count, 3, "a call without purchase attributes must not hit the purchase's entry")
+        XCTAssertNil(bodies().last?["paymentType"])
+        XCTAssertNotEqual(impl.capturedPayload?.cacheProperties?.generation, purchaseGeneration)
+    }
+
+    /// A purchase value written into the fixed key must not make a call that does not send it share a
+    /// key with a call that does, in either order.
+    func test_execute_configuredPurchaseValue_callWithoutItThenWithIt_sendsIt() throws {
+        initialize(cacheEnabled: true)
+        impl.rendersPlacements = false
+        let bodies = try recordOffersRequests()
+        let viewName = "checkout"
+        let cacheDuration = TimeInterval(300)
+        let config = RoktConfig.Builder()
+            .cacheConfig(RoktConfig.CacheConfig(cacheDuration: cacheDuration,
+                                                cacheAttributes: ["region": "US", "paymentType": "card"]))
+            .build()
+
+        executeAndWait(viewName: viewName, attributes: ["email": "a@b.com"], config: config)
+        waitForCachedResponse(viewName: viewName, cacheKey: ["region": "US"], cacheDuration: cacheDuration)
+
+        executeAndWait(viewName: viewName, attributes: ["email": "a@b.com", "paymentType": "card"], config: config)
+
+        XCTAssertEqual(bodies().count, 2)
+        XCTAssertEqual(bodies().last?["paymentType"], "card")
+    }
+
+    func test_execute_configuredPurchaseValue_callWithItThenWithout_isNotServedThePurchase() throws {
+        initialize(cacheEnabled: true)
+        impl.rendersPlacements = false
+        let bodies = try recordOffersRequests()
+        let viewName = "checkout"
+        let cacheDuration = TimeInterval(300)
+        let config = RoktConfig.Builder()
+            .cacheConfig(RoktConfig.CacheConfig(cacheDuration: cacheDuration,
+                                                cacheAttributes: ["region": "US", "paymentType": "card"]))
+            .build()
+
+        executeAndWait(viewName: viewName, attributes: ["email": "a@b.com", "paymentType": "card"], config: config)
+        let purchaseGeneration = try XCTUnwrap(impl.capturedPayload?.cacheProperties?.generation)
+        waitForCachedResponse(viewName: viewName,
+                              cacheKey: ["region": "US", "paymentType": "card"],
+                              cacheDuration: cacheDuration)
+
+        executeAndWait(viewName: viewName, attributes: ["email": "a@b.com"], config: config)
+
+        XCTAssertEqual(bodies().count, 2)
+        XCTAssertNotEqual(impl.capturedPayload?.cacheProperties?.generation, purchaseGeneration)
+    }
+
+    /// Routes this test's placement events through `impl` and records the events requests.
+    private func captureEvents() -> MockTxnEventsHTTPClient {
+        let eventsClient = MockTxnEventsHTTPClient()
+        impl.makeTxnEventServiceOverride = { tagId in
+            TxnEventService(environment: .Prod,
+                            accountId: tagId,
+                            sdkVersion: "5.2.2",
+                            sessionManager: TxnSessionManager(),
+                            httpClient: eventsClient,
+                            baseBackoff: 0,
+                            sleep: { _ in })
+        }
+        let originalImplementation = Rokt.shared.roktImplementation
+        Rokt.shared.roktImplementation = impl
+        addTeardownBlock { Rokt.shared.roktImplementation = originalImplementation }
+        return eventsClient
+    }
+
+    private func storedSentEventHashes(_ cached: LayoutPageCacheProperties) -> Set<String> {
+        ExperienceCacheManager.getCachedExperiencesViewState(
+            viewName: cached.viewName, attributes: cached.experienceCacheAttributes, generation: cached.generation
+        )?.sentEventHashes ?? []
+    }
+
+    /// A cached placement still on screen keeps its sent-event hashes after a later uncached execute:
+    /// what it stored survives, and an event it already sent is not sent again.
+    func test_execute_uncachedExecuteAfterCachedPlacement_keepsItsSentEventHashes() throws {
+        initialize(cacheEnabled: true)
+        impl.rendersPlacements = false
+        _ = try recordOffersRequests()
+        let eventsClient = captureEvents()
+        let processor = PlatformEventProcessor()
+        let config = RoktConfig.Builder()
+            .cacheConfig(RoktConfig.CacheConfig(cacheDuration: 300))
+            .build()
+        let first = eventsPayload([.mock(eventType: .SignalImpression, parentGuid: "first")])
+
+        executeAndWait(viewName: "checkout", attributes: ["email": "a@b.com"], config: config)
+        let cached = try XCTUnwrap(impl.capturedPayload?.cacheProperties)
+        processor.process(first, executeId: "cached", cacheProperties: cached)
+        waitUntil({ self.storedSentEventHashes(cached).count == 1 }, timeout: 10)
+
+        executeAndWait(viewName: "other", attributes: ["email": "c@d.com"], config: nil)
+        XCTAssertNil(impl.capturedPayload?.cacheProperties)
+
+        processor.process(eventsPayload([.mock(eventType: .SignalImpression, parentGuid: "second")]),
+                          executeId: "cached", cacheProperties: cached)
+        waitUntil({ self.storedSentEventHashes(cached).count == 2 }, timeout: 10)
+        XCTAssertEqual(storedSentEventHashes(cached).count, 2, "the earlier hash must survive the uncached execute")
+
+        waitUntil({ eventsClient.callCount == 2 }, timeout: 10)
+        processor.process(first, executeId: "cached", cacheProperties: cached)
+        let settled = expectation(description: "settled")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { settled.fulfill() }
+        wait(for: [settled], timeout: 3)
+        XCTAssertEqual(eventsClient.callCount, 2, "an event the cached placement already sent must not go out again")
+    }
+
+    /// Two placements rendered from one cached response share one set, so an event from the older one
+    /// never persists a snapshot missing the newer one's events.
+    func test_execute_twoRendersOfOneCachedResponse_persistEveryEvent() throws {
+        initialize(cacheEnabled: true)
+        impl.rendersPlacements = false
+        let bodies = try recordOffersRequests()
+        _ = captureEvents()
+        let processor = PlatformEventProcessor()
+        let attributes = ["email": "a@b.com"]
+        let cacheDuration = TimeInterval(300)
+        let config = RoktConfig.Builder()
+            .cacheConfig(RoktConfig.CacheConfig(cacheDuration: cacheDuration))
+            .build()
+
+        executeAndWait(viewName: "checkout", attributes: attributes, config: config)
+        let olderRender = try XCTUnwrap(impl.capturedPayload?.cacheProperties)
+        waitForCachedResponse(viewName: "checkout", cacheKey: attributes, cacheDuration: cacheDuration)
+        executeAndWait(viewName: "checkout", attributes: attributes, config: config)
+        let newerRender = try XCTUnwrap(impl.capturedPayload?.cacheProperties)
+        XCTAssertEqual(bodies().count, 1)
+        XCTAssertEqual(newerRender.generation, olderRender.generation)
+
+        processor.process(eventsPayload([.mock(eventType: .SignalImpression, parentGuid: "newer")]),
+                          executeId: "newer", cacheProperties: newerRender)
+        waitUntil({ self.storedSentEventHashes(newerRender).count == 1 }, timeout: 10)
+        processor.process(eventsPayload([.mock(eventType: .SignalImpression, parentGuid: "older")]),
+                          executeId: "older", cacheProperties: olderRender)
+        waitUntil({ self.storedSentEventHashes(olderRender).count == 2 }, timeout: 10)
+
+        XCTAssertEqual(storedSentEventHashes(olderRender).count, 2)
+    }
+
+    private func eventsPayload(_ events: [RoktEventRequest]) -> [String: Any] {
+        guard let data = try? JSONEncoder().encode(RoktSessionEventsBody(events: events)),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return [:]
+        }
+        return dict
+    }
+
+    /// When the cache key is the call's own attributes, a hit already means the same payment type and
+    /// order reference, so a repeat of the same confirmation call is still served from the cache.
+    func test_execute_defaultCacheKey_samePurchaseAttributes_stillReadsCache() throws {
+        initialize(cacheEnabled: true)
+        impl.rendersPlacements = false
+        let bodies = try recordOffersRequests()
+        let viewName = "checkout"
+        let attributes = ["email": "a@b.com", "paymentType": "card", "confirmationref": "1"]
+        let cacheDuration = TimeInterval(300)
+        let config = RoktConfig.Builder()
+            .cacheConfig(RoktConfig.CacheConfig(cacheDuration: cacheDuration))
+            .build()
+
+        executeAndWait(viewName: viewName, attributes: attributes, config: config)
+        waitForCachedResponse(viewName: viewName, cacheKey: attributes, cacheDuration: cacheDuration)
+
+        executeAndWait(viewName: viewName, attributes: attributes, config: config)
+
+        XCTAssertEqual(bodies().count, 1)
+        XCTAssertNotNil(impl.capturedPayload?.cacheProperties)
+    }
+
+    /// An empty cacheAttributes map counts as unset: the key falls back to the call's attributes,
+    /// so calls with different attributes do not share one cached response.
+    func test_execute_emptyCacheAttributes_keysOnCallAttributes() throws {
+        initialize(cacheEnabled: true)
+        impl.rendersPlacements = false
+        let bodies = try recordOffersRequests()
+        let viewName = "checkout"
+        let firstAttributes = ["email": "a@b.com"]
+        let cacheDuration = TimeInterval(300)
+        let config = RoktConfig.Builder()
+            .cacheConfig(RoktConfig.CacheConfig(cacheDuration: cacheDuration, cacheAttributes: [:]))
+            .build()
+
+        executeAndWait(viewName: viewName, attributes: firstAttributes, config: config)
+        waitForCachedResponse(viewName: viewName, cacheKey: firstAttributes, cacheDuration: cacheDuration)
+
+        executeAndWait(viewName: viewName, attributes: ["email": "c@d.com"], config: config)
+
+        XCTAssertEqual(bodies().count, 2, "different call attributes must not hit one shared cache entry")
+        XCTAssertEqual(bodies().last?["email"], "c@d.com")
+    }
+
+    /// A call without a config must not inherit the cache config of the call before it.
+    func test_execute_nilConfigAfterCachedCall_doesNotReadCache() throws {
+        initialize(cacheEnabled: true)
+        impl.rendersPlacements = false
+        let bodies = try recordOffersRequests()
+        let viewName = "checkout"
+        let attributes = ["email": "a@b.com"]
+        let cacheDuration = TimeInterval(300)
+        let config = RoktConfig.Builder()
+            .colorMode(.dark)
+            .cacheConfig(RoktConfig.CacheConfig(cacheDuration: cacheDuration))
+            .build()
+
+        executeAndWait(viewName: viewName, attributes: attributes, config: config)
+        waitForCachedResponse(viewName: viewName, cacheKey: attributes, cacheDuration: cacheDuration)
+
+        executeAndWait(viewName: viewName, attributes: attributes, config: nil)
+
+        XCTAssertEqual(bodies().count, 2, "a call with no config must not be served from the cache")
+        XCTAssertNil(impl.capturedPayload?.cacheProperties)
+        XCTAssertFalse(impl.roktConfig.cacheConfig.isCacheEnabled())
+        XCTAssertEqual(impl.roktConfig.colorMode, .dark, "the color mode still carries over")
+    }
+
+    /// On a cache miss the request carries the call's own attributes, not the cache key.
+    func test_execute_cacheMiss_requestBodyEqualsCallAttributes() throws {
+        initialize(cacheEnabled: true)
+        impl.rendersPlacements = false
+        let bodies = try recordOffersRequests()
+        let attributes = ["email": "a@b.com", "firstname": "Sam", "paymenttype": "card"]
+        let config = RoktConfig.Builder()
+            .cacheConfig(RoktConfig.CacheConfig(cacheDuration: 300, cacheAttributes: ["region": "US"]))
+            .build()
+
+        executeAndWait(viewName: "checkout", attributes: attributes, config: config)
+
+        XCTAssertEqual(bodies(), [attributes])
     }
 
     private static let renderPluginId = "render-plugin"

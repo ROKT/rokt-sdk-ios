@@ -689,6 +689,39 @@ class ExperienceCacheTests: XCTestCase {
         ))
         XCTAssertNil(cachedExperiencesViewState)
     }
+
+    // MARK: Per-call purchase attributes
+
+    func test_isPerCallPurchaseAttributeKey_matchesKeysWhateverTheirCaseOrSeparators() {
+        for key in ["paymenttype", "paymentType", "payment_type", "Payment-Type", "PAYMENT TYPE",
+                    "rawPaymentType", "ccbin", "cc_bin", "last4", "confirmationref", "confirmationNumber",
+                    "orderId", "order_number", "transactionId", "amount", "totalPrice", "subtotal", "tax",
+                    "shipping", "discount", "currency", "cartItems", "quantity", "conversionType",
+                    "paypalPayerId", "paymentBinFirst6", "cardType", "paymentMethod", "last4digits",
+                    "creditCardBin", "totalTax", "total_shipping"] {
+            XCTAssertTrue(ExperienceCacheUtils.isPerCallPurchaseAttributeKey(key), "\(key) should count")
+        }
+    }
+
+    func test_isPerCallPurchaseAttributeKey_matchesPaymentServiceProviderPrefix() {
+        XCTAssertTrue(ExperienceCacheUtils.isPerCallPurchaseAttributeKey("paymentServiceProvider"))
+        XCTAssertTrue(ExperienceCacheUtils.isPerCallPurchaseAttributeKey("payment_service_provider_id"))
+    }
+
+    func test_isPerCallPurchaseAttributeKey_ignoresOtherKeys() {
+        for key in ["email", "firstname", "country", "confirmation", "taxonomy", ""] {
+            XCTAssertFalse(ExperienceCacheUtils.isPerCallPurchaseAttributeKey(key), "\(key) should not count")
+        }
+    }
+
+    func test_isPerCallPurchaseAttributeKey_matchesNamespacedKeysByTheirLastPart() {
+        for key in ["rokt.ccbin", "ppu.paymentType", "checkout.order_id", "rokt.last4Digits"] {
+            XCTAssertTrue(ExperienceCacheUtils.isPerCallPurchaseAttributeKey(key), "\(key) should count")
+        }
+        for key in ["rokt.taxonomy", "payment.", "."] {
+            XCTAssertFalse(ExperienceCacheUtils.isPerCallPurchaseAttributeKey(key), "\(key) should not count")
+        }
+    }
 }
 
 extension XCTestCase {

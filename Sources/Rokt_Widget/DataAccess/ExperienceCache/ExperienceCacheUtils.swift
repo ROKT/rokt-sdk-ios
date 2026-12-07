@@ -178,6 +178,45 @@ struct ExperienceCacheUtils {
         }
     }
 
+    // MARK: Per-call purchase attributes
+
+    /// Normalised keys whose values describe the purchase being made in this call. They are always part
+    /// of the cache key, so a response cached for one purchase is never served to a call for another.
+    private static let perCallPurchaseAttributeKeys: Set<String> = [
+        "paymenttype", "rawpaymenttype", "paymentmethod", "ccbin", "rawccbin", "creditcardbin",
+        "paymentbinfirst6", "cardtype", "last4", "last4digits", "paypalpayerid", "confirmationref",
+        "confirmationnum", "confirmationnumber", "orderid", "ordernumber", "transactionid", "amount",
+        "totalprice", "subtotal", "tax", "totaltax", "shipping", "totalshipping", "discount", "currency",
+        "cartitems", "quantity", "conversiontype"
+    ]
+    private static let perCallPurchaseAttributeKeyPrefixes = ["paymentserviceprovider"]
+
+    /**
+     Whether an attribute key describes the purchase being made in this call, such as a payment type or
+     an order reference.
+
+     Keys are compared lowercased with every character other than a-z, 0-9 and `.` removed, so
+     `paymentType`, `payment_type` and `Payment-Type` all count. For a namespaced key such as
+     `rokt.ccbin`, the part after the last `.` is compared.
+
+     - Parameters:
+      - key: An attribute key received in execute.
+     */
+    static func isPerCallPurchaseAttributeKey(_ key: String) -> Bool {
+        let normalised = normalisedAttributeKey(key)
+        let lastSegment = normalised.split(separator: ".").last.map(String.init) ?? ""
+        return [normalised, lastSegment].contains { candidate in
+            perCallPurchaseAttributeKeys.contains(candidate)
+                || perCallPurchaseAttributeKeyPrefixes.contains { candidate.hasPrefix($0) }
+        }
+    }
+
+    private static func normalisedAttributeKey(_ key: String) -> String {
+        String(key.lowercased().unicodeScalars.filter { scalar in
+            ("a"..."z").contains(scalar) || ("0"..."9").contains(scalar) || scalar == "."
+        }.map(Character.init))
+    }
+
     /**
      Compute and return experience cache hash key
 

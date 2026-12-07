@@ -151,6 +151,11 @@ class RoktInternalImplementation {
 
     private let linkHandler: LinkHandler
     var sentEventHashes: ThreadSafeSet<String> = .init()
+    // The sent-event hashes of the cached response currently in the cache, shared by every placement
+    // rendered from it, so two renders of one response never persist diverging snapshots. The cache
+    // holds one response at a time, so this holds at most one generation.
+    private var cachedGenerationSentEventHashes: (generation: String, hashes: ThreadSafeSet<String>)?
+    private let cachedGenerationSentEventHashesLock = NSLock()
 
     // Persists unsent event batches so an offline/rate-limited failure is replayed on the next init.
     // Test-only override; production always uses the default file-backed store.
@@ -475,7 +480,17 @@ class RoktInternalImplementation {
         for attributes: [String: String],
         privacyControl: RoktPrivacyControl?
     ) -> [String: String] {
-        var cacheAttributes = roktConfig.cacheConfig.getCacheAttributesOrFallback(attributes)
+        // An empty cacheAttributes map would give every call the same key, so it counts as unset.
+        let configuredCacheAttributes = roktConfig.cacheConfig.cacheAttributes ?? [:]
+        var cacheAttributes = configuredCacheAttributes.isEmpty ? attributes : configuredCacheAttributes
+        // Purchase attributes in the key come only from the call: a response cached for one payment
+        // type or order must never be served to a call carrying another, nor to a call carrying none.
+        // A purchase value written into a fixed key would make a call that does not send it look like
+        // one that does, so those are dropped first.
+        cacheAttributes = cacheAttributes.filter { !ExperienceCacheUtils.isPerCallPurchaseAttributeKey($0.key) }
+        for (key, value) in attributes where ExperienceCacheUtils.isPerCallPurchaseAttributeKey(key) {
+            cacheAttributes[key] = value
+        }
         let privacyPayload = RoktAPIHelper.getPrivacyControlPayload(
             attributes: attributes,
             privacyControl: privacyControl
@@ -610,7 +625,9 @@ class RoktInternalImplementation {
         self.attributes = attributes
         processedEvents = PlatformEventProcessor(stateBagManager: stateManager)
         fontDiagnostics = FontDiagnosticsViewModel()
-        roktConfig = config ?? roktConfig
+        // A call without a config must not inherit the previous call's cache config: that would read
+        // and write the cache for a call that never asked for it. The color mode carries over as before.
+        roktConfig = config ?? RoktConfig.Builder().colorMode(roktConfig.colorMode).build()
     }
 
     private func isPrivacyDenied(_ status: ATTrackingManager.AuthorizationStatus) -> Bool {
@@ -1889,7 +1906,17 @@ class RoktInternalImplementation {
             let experiencesViewState = ExperienceCacheManager.getCachedExperiencesViewState(
                 viewName: viewName, attributes: cacheAttributes, generation: cacheGeneration
             )
-            sentEventHashes = ThreadSafeSet(Array(experiencesViewState?.sentEventHashes ?? .init()))
+            // Placements from this response share one set, seeded from the cache, and keep it even when
+            // a later execute replaces the shared dedup set, so what they persist never shrinks.
+            let placementSentEventHashes = cachedGenerationSentEventHashesLock.withLock { () -> ThreadSafeSet<String> in
+                if let current = cachedGenerationSentEventHashes, current.generation == cacheGeneration {
+                    return current.hashes
+                }
+                let hashes = ThreadSafeSet(Array(experiencesViewState?.sentEventHashes ?? .init()))
+                cachedGenerationSentEventHashes = (generation: cacheGeneration, hashes: hashes)
+                return hashes
+            }
+            sentEventHashes = placementSentEventHashes
 
             let pluginViewStates = getLayoutPluginViewStates(pageModel: pageModel,
                                                              viewName: viewName,
@@ -1910,7 +1937,8 @@ class RoktInternalImplementation {
                 experienceCacheAttributes: cacheAttributes,
                 generation: cacheGeneration,
                 pluginViewStates: pluginViewStates,
-                onPluginViewStateChange: onPluginViewStateChange
+                onPluginViewStateChange: onPluginViewStateChange,
+                sentEventHashes: placementSentEventHashes
             )
             return LayoutPageExecutePayload(pageModel: pageModel,
                                             cacheProperties: cacheProperties)
@@ -2259,10 +2287,13 @@ struct LayoutPageExecutePayload {
 
 struct LayoutPageCacheProperties {
     let viewName: String?
-    // Snapshot aligned with cache-attribute keys for this execute (see getCacheAttributesOrFallback).
+    // Snapshot aligned with cache-attribute keys for this execute (see effectiveCacheAttributes).
     let experienceCacheAttributes: [String: String]
     // The cached response this page's view state belongs to.
     let generation: String
     let pluginViewStates: [RoktPluginViewState]?
     let onPluginViewStateChange: ((RoktPluginViewState) -> Void)?
+    // Hashes of the events sent by placements rendered from this cached response, seeded from the
+    // cache. Persisted instead of the shared dedup set, which a later execute may replace.
+    var sentEventHashes: ThreadSafeSet<String> = ThreadSafeSet()
 }

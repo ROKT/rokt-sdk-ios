@@ -29,7 +29,6 @@ final class ThreadSafeSet<Element: Hashable>: @unchecked Sendable {
         return storage.count
     }
 
-    // periphery:ignore - used by tests
     func contains(_ member: Element) -> Bool {
         lock.lock()
         defer { lock.unlock() }

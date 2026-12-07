@@ -139,28 +139,42 @@ class PlatformEventProcessor {
 
         // In-memory dedup runs unconditionally, regardless of cache state. Always-resend events
         // (user interactions and product responses) are exempt so repeated actions are never dropped.
+        // A placement rendered from the cache also checks its own set: a later execute may have
+        // replaced the shared one, and an event it already sent must not go out again.
         let sentEventHashes = Rokt.shared.roktImplementation.sentEventHashes
+        var newEventHashes: [String] = []
         let newEvents = nonDiagnosticEvents.filter { event in
             guard Self.shouldDeduplicate(event) else { return true }
-            return sentEventHashes.insert(Self.processedEvent(from: event).getHashString()).inserted
+            let hash = Self.processedEvent(from: event).getHashString()
+            if cacheProperties?.sentEventHashes.contains(hash) == true {
+                _ = sentEventHashes.insert(hash)
+                return false
+            }
+            guard sentEventHashes.insert(hash).inserted else { return false }
+            newEventHashes.append(hash)
+            return true
         }
         guard !newEvents.isEmpty else { return }
 
         sendEvents(newEvents)
 
         // Cache-persistence stays gated: only persist the sent-event hashes when the cache is
-        // enabled + configured and we have cache properties for the current view.
+        // enabled and this placement came with cache properties, which it only has when its own
+        // execute had caching configured. The current config is not checked: a later execute
+        // with a different config must not stop a placement still on screen from persisting.
         guard Rokt.shared.roktImplementation.initFeatureFlags.isEnabled(.cacheEnabled),
-              Rokt.shared.roktImplementation.roktConfig.cacheConfig.isCacheEnabled(),
               let cacheProperties
         else { return }
 
+        // Persist this placement's own hashes, never the shared set: a later execute may have replaced
+        // the shared set, and writing it here would drop the hashes this generation already sent.
+        newEventHashes.forEach { _ = cacheProperties.sentEventHashes.insert($0) }
         ExperienceCacheManager.cacheExperiencesViewStateSentEventHashes(viewName: cacheProperties.viewName,
                                                                         attributes: cacheProperties
                                                                             .experienceCacheAttributes,
                                                                         generation: cacheProperties.generation,
-                                                                        sentEventHashes: Rokt.shared.roktImplementation
-                                                                        .sentEventHashes.allElements)
+                                                                        sentEventHashes: cacheProperties
+                                                                            .sentEventHashes.allElements)
     }
 
     // SignalUserInteraction and SignalActivation both map to `user_interaction`; each action

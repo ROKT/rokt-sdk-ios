@@ -4,7 +4,7 @@ import XCTest
 
 // Verifies that in-memory event dedup runs unconditionally, that always-resend
 // events (user interactions and product responses) are exempt from dedup, and cache-persistence stays gated on the
-// cache being enabled + configured.
+// cache feature flag and on the placement having cache properties.
 final class TestPlatformEventProcessorDedup: XCTestCase {
 
     private var sut: PlatformEventProcessor!
@@ -249,5 +249,26 @@ final class TestPlatformEventProcessorDedup: XCTestCase {
         XCTAssertTrue(XCTestCase.experienceCacheExperiencesViewStateFileExists(
             viewName: mockedViewName, attributes: mockedAttributes, generation: "test-generation"
         ))
+    }
+    // A placement rendered from the cache persists its own hashes, not the shared set: after a later
+    // uncached execute replaced the shared set (and turned the cache config off), its next event must
+    // add to what it stored, not overwrite it.
+    func testCachedPlacementPersistsItsOwnHashesAfterSharedSetIsReplaced() {
+        enableCache()
+        var properties = cacheProperties()
+        properties.sentEventHashes = ThreadSafeSet(["hash-sent-earlier"])
+        impl.sentEventHashes = ThreadSafeSet()
+        impl.roktConfig = RoktConfig.Builder().build()
+
+        sut.process(payload([.mock(eventType: .SignalImpression)]), executeId: "1", cacheProperties: properties)
+        waitUntil { self.stub.callCount == 1 }
+
+        let stored = {
+            ExperienceCacheManager.getCachedExperiencesViewState(
+                viewName: self.mockedViewName, attributes: self.mockedAttributes, generation: "test-generation"
+            )?.sentEventHashes ?? []
+        }
+        waitUntil({ stored().count == 2 }, timeout: 10)
+        XCTAssertTrue(stored().contains("hash-sent-earlier"))
     }
 }
