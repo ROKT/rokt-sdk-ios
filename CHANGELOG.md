@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ## [Unreleased]
 
+## [5.6.1] - 2026-12-07
+
+### Core
+
+#### Fixed
+
+- Reuse the API session and close the ones it replaces ([#376](https://github.com/ROKT/rokt-sdk-ios/pull/376))
+- Send payment and order details instead of serving a cached experience
+
+#### Changed
+
+- Bump peter-evans/create-pull-request from 8.1.2 to 8.1.3 ([#375](https://github.com/ROKT/rokt-sdk-ios/pull/375))
+- Count recorded placement events ([#377](https://github.com/ROKT/rokt-sdk-ios/pull/377))
+- Check the consumer contract against production before a release ([#381](https://github.com/ROKT/rokt-sdk-ios/pull/381))
+- Add a version bump script for releases
+- Require Rokt UX Helper 2.2.0 and DcuiSchema 2.12.0
+- Open iOS release notes pull requests in ROKT/marketing
+- Bump the minor-and-patch group in /.github/workflows with 3 updates
+- Create the iOS notes folder before moving release notes
+
 ## [5.6.0] - 2026-11-20
 
 ### Core
@@ -749,7 +769,8 @@ For a complete migration walkthrough with before/after code examples, see the [v
 - Fix threading crash in BaseDependencyInjection sharedItems
 - Open linked URLs from bottomsheet in full-screen height
 
-[unreleased]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.0...HEAD
+[unreleased]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.1...HEAD
+[5.6.1]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.0...5.6.1
 [5.6.0]: https://github.com/ROKT/rokt-sdk-ios/compare/5.5.6...5.6.0
 [5.5.6]: https://github.com/ROKT/rokt-sdk-ios/compare/5.5.5...5.5.6
 [5.5.5]: https://github.com/ROKT/rokt-sdk-ios/compare/5.5.4...5.5.5
