@@ -5,8 +5,6 @@
     "dest_org": "ROKT",
     "dest_repo": "rokt-payment-extension-ios",
     "podspec": "Packages/rokt-payment-extension-ios/RoktPaymentExtension.podspec",
-    "changelog_file": "CHANGELOG.md",
-    "cocoapods_publish_order": 1,
-    "pod_trunk_name": "RoktPaymentExtension"
+    "changelog_file": "CHANGELOG.md"
   }
 ]

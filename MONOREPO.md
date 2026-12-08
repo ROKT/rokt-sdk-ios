@@ -6,20 +6,18 @@ This repository is the **canonical** home for the Rokt iOS SDK (`Rokt-Widget`) a
 
 The SDK depends on **RoktUXHelper** via [`rokt-ux-helper-ios`](https://github.com/ROKT/rokt-ux-helper-ios): see [`Package.swift`](Package.swift) and `Rokt-Widget.podspec`.
 
-[`Packages/matrix.json`](Packages/matrix.json) drives **Release – Publish** mirror and CocoaPods steps for the payment extension only (same idea as mParticle’s `Kits/matrix.json`). Add a new object to the array to onboard another subtree mirror; use `cocoapods_publish_order` so trunk pushes stay in the right order before `Rokt-Widget`.
+[`Packages/matrix.json`](Packages/matrix.json) lists the packages to test with Swift Package Manager
+and mirror on release. Add a new object to the array to onboard another subtree mirror.
 
 ## Matrix fields
 
-| Field                     | Purpose                                                                           |
-| ------------------------- | --------------------------------------------------------------------------------- |
-| `name`                    | Job label / `git subtree` split branch suffix                                     |
-| `local_path`              | Monorepo prefix for `git subtree split`                                           |
-| `dest_org`, `dest_repo`   | Mirror GitHub `owner/repo`                                                        |
-| `podspec`                 | Path to podspec for `pod trunk push`                                              |
-| `changelog_file`          | Changelog used for mirror GitHub release notes (usually root `CHANGELOG.md`)      |
-| `cocoapods_publish_order` | Lower runs first in the sequential trunk job                                      |
-| `pod_trunk_name`          | CocoaPods trunk API name for `wait_for_pod_version_on_trunk` before `Rokt-Widget` |
-| `mirror_force_push_main`  | If `true`, `git push --force` to mirror `main` (one-time / recovery only)         |
+| Field                    | Purpose                                                                      |
+| ------------------------ | ---------------------------------------------------------------------------- |
+| `name`                   | Job label / `git subtree` split branch suffix                                |
+| `local_path`             | Package test directory and prefix for `git subtree split`                    |
+| `dest_org`, `dest_repo`  | Mirror GitHub `owner/repo`                                                   |
+| `changelog_file`         | Changelog used for mirror GitHub release notes (usually root `CHANGELOG.md`) |
+| `mirror_force_push_main` | If `true`, `git push --force` to mirror `main` (one-time / recovery only)    |
 
 The matrix must stay a **non-empty** JSON array so the mirror matrix job has at least one leg.
 
@@ -33,7 +31,7 @@ The matrix must stay a **non-empty** JSON array so the mirror matrix job has at 
 
 `Rokt-Widget.podspec` declares **`RoktUXHelper`** for CocoaPods (see podspec); that library is released from [`rokt-ux-helper-ios`](https://github.com/ROKT/rokt-ux-helper-ios).
 
-Mirrors and CocoaPods tags for the payment extension use **that same version** as `rokt-sdk-ios`.
+The mirrored payment extension's GitHub release uses **the same version** as `rokt-sdk-ios`.
 
 ## Swift Package Manager
 
@@ -42,8 +40,6 @@ Partners consume **RoktUXHelper** from [`github.com/ROKT/rokt-ux-helper-ios`](ht
 ## Pull request checks
 
 [Pull Request](.github/workflows/pull-request.yml) runs **`xcodebuild test`** from the root of each [`Packages/matrix.json`](Packages/matrix.json) `local_path` for mirrored packages (same pattern as [mParticle kit SPM tests](https://github.com/mParticle/mparticle-apple-sdk/blob/main/.github/workflows/build-kits.yml)), alongside the root `Rokt-Widget` SPM tests and Example scheme tests.
-
-**Podspec lint** runs `pod lib lint Rokt-Widget.podspec` against CocoaPods trunk; **`RoktUXHelper`** must satisfy the range declared in `Rokt-Widget.podspec` (see podspec).
 
 **Periphery** (`.periphery.yml`) sets `exclude_tests: true` and excludes **`RoktPaymentExtension`** (and its test target) so the Example app does not produce false positives for that vendored kit.
 
@@ -55,9 +51,13 @@ Partners consume **RoktUXHelper** from [`github.com/ROKT/rokt-ux-helper-ios`](ht
 **Release – Publish** (same commit / same version):
 
 - GitHub release + XCFramework on **this** repo (`rokt-sdk-ios`).
-- **`Packages/matrix.json`** is loaded once; each row runs a **parallel** mirror job (subtree split → push → GitHub release on that mirror, tag = root `VERSION`).
-- One **sequential** job runs `pod trunk push` for each row’s `podspec`, ordered by `cocoapods_publish_order`.
-- **Rokt-Widget** publishes last; the workflow waits on trunk for each matrix `pod_trunk_name` at the ecosystem version, then validates and pushes `Rokt-Widget.podspec` (which must resolve **`RoktUXHelper`** on trunk within the declared range).
+- Each package in `Packages/matrix.json` runs a parallel mirror job: split the subtree, push it and
+  create a GitHub release in the mirror with the root `VERSION` as its tag.
+- On `main`, a successful GitHub release and package mirror trigger the demo app release.
+
+The podspecs remain in the repository for CocoaPods compatibility. The GitHub Actions workflows no
+longer lint podspecs or publish new versions to CocoaPods trunk. Existing installs that use previously
+published versions are unchanged.
 
 ### GitHub App access
 
@@ -67,7 +67,7 @@ The release GitHub App (`SDK_RELEASE_GITHUB_CLIENT_ID` / `SDK_RELEASE_GITHUB_APP
 - **contents: write** on `rokt-demo-ios`, for the demo release dispatch.
 - **contents: write** and **pull-requests: write** on `rokt-sdk-ios`, for the maintenance trunk upgrade pull requests.
 
-Both secrets, and the CocoaPods trunk token (`COCOAPODS_TRUNK_TOKEN`), live in the **`release`** environment, which allows only `main` and maintenance branches listed by exact name. When you cut a new `maintenance/<major>.x`, add it to that environment's deployment branches, or its Release – Publish run stops at **Create GitHub release (Rokt-Widget)**, before it creates the tag or publishes anything. Add the branch, then re-run the failed jobs.
+Both GitHub App secrets live in the **`release`** environment, which allows only `main` and maintenance branches listed by exact name. When you cut a new `maintenance/<major>.x`, add it to that environment's deployment branches, or its Release – Publish run stops at **Create GitHub release (Rokt-Widget)**, before it creates the tag or publishes anything. Add the branch, then re-run the failed jobs.
 
 ### First-time subtree mirror
 
@@ -83,4 +83,4 @@ Resolve conflicts, align versions with root `VERSION` if needed, then merge.
 
 ## Related pattern
 
-Similar in spirit to [mParticle’s Apple SDK monorepo](https://github.com/mParticle/mparticle-apple-sdk) (subtree split, mirrors, ordered CocoaPods), with **one shared semver** for the Rokt iOS SDK and its mirrored payment extension.
+Similar in spirit to [mParticle’s Apple SDK monorepo](https://github.com/mParticle/mparticle-apple-sdk) (subtree split and mirroring), with **one shared semver** for the Rokt iOS SDK and its mirrored payment extension.

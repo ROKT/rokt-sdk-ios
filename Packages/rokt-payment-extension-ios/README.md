@@ -37,6 +37,11 @@ dependencies: [
 
 ### CocoaPods
 
+CocoaPods is a legacy install option for versions already published to CocoaPods trunk.
+Use [Swift Package Manager](#swift-package-manager) for new versions.
+
+For an existing CocoaPods integration, the `Podfile` entry is:
+
 ```ruby
 pod 'RoktPaymentExtension'
 ```

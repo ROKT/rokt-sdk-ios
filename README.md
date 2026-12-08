@@ -50,7 +50,10 @@ dependencies: [
 
 ### CocoaPods
 
-Add to your `Podfile`:
+CocoaPods is a legacy install option for versions already published to CocoaPods trunk.
+Use [Swift Package Manager](#swift-package-manager-recommended) for new versions.
+
+For an existing CocoaPods integration, the `Podfile` entry is:
 
 ```ruby
 pod 'Rokt-Widget'

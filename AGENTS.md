@@ -9,8 +9,9 @@ integration docs are at <https://docs.rokt.com/developers/integration-guides/ios
 
 ## What this is
 
-A public, source-distributed iOS SDK consumed by partner apps over SPM and CocoaPods — not an
-app. Priorities, in order: public API stability, binary size, thread safety, privacy. Prefer
+A public, source-distributed iOS SDK for partner apps, not an app. New versions use Swift
+Package Manager (SPM). CocoaPods is a legacy install option for previously published versions.
+Priorities, in order: public API stability, binary size, thread safety, privacy. Prefer
 additive change and deprecation over refactoring. Never crash or block the main thread on bad
 input or a failed request; fall back and report through the error callback.
 
@@ -34,7 +35,7 @@ Only the parts `ls` will not tell you:
 - `Sources/Rokt_Widget/Rokt.swift` — the public API entry point.
 - `Packages/rokt-payment-extension-ios/` — a git subtree mirrored out to its own repo on release,
   not a vendored third party. It shares the root `VERSION`. `MONOREPO.md` has the mechanics, and
-  documents `Packages/matrix.json`, which drives the mirror and CocoaPods ordering.
+  documents `Packages/matrix.json`, which lists the packages to test with SPM and mirror on release.
 - `Example/Tests/` — the `rokt_Tests` target: Quick/Nimble specs, the JSON layout fixtures and
   `NetworkMock/`. This is what CI labels "UI Tests".
 - `Tests/Rokt_WidgetTests/` — SPM unit tests. `Tests/ContractTests/` — the PactSwift consumer
@@ -103,8 +104,8 @@ Only the parts `ls` will not tell you:
 - Because of that, `dcui-swift-schema` is pinned **exactly** in `Package.swift` and to the same
   version in `Rokt-Widget.podspec`, and must match the version `rokt-ux-helper-ios` pins —
   DcuiSchema types reach us across RoktUXHelper's public API. Bump all three together.
-- Every podspec dependency version must already be published on CocoaPods trunk or Podspec Lint
-  fails for reasons unrelated to your change. `MONOREPO.md` has the release ordering.
+- Keep the podspecs for legacy CocoaPods compatibility. New versions are not published to
+  CocoaPods trunk. See the [release flow](MONOREPO.md#release-flow).
 - A new third-party dependency needs a size and performance justification, and approval. Ask
   first.
 
@@ -141,9 +142,9 @@ Only the parts `ls` will not tell you:
   changelog step.
 - No repo-local PR template; GitHub applies the org-wide default from `ROKT/.github` automatically.
 - The default-branch ruleset requires only a subset of the Pull Request workflow's jobs — Trunk
-  Check, SPM Unit Tests, UI Tests and Consumer Test (PactSwift). Podspec Lint, Package SPM Tests,
-  Periphery Scan and SDK Size Report are advisory and can be red on a mergeable PR. Re-check the
-  ruleset before relying on that split.
+  Check, SPM Unit Tests, UI Tests and Consumer Test (PactSwift). Package SPM Tests, Periphery Scan
+  and SDK Size Report are advisory and can be red on a mergeable PR. The GitHub Actions Pull
+  Request workflow no longer runs Podspec Lint. Re-check the ruleset before relying on that split.
 - Merges are squash-only, need a CODEOWNERS approval from `@ROKT/sdk-engineering` with every
   review thread resolved, and **any push dismisses existing approvals** — finish pushing before
   you ask for review.
