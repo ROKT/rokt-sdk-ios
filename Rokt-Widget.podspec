@@ -24,5 +24,5 @@ Pod::Spec.new do |s|
 
   s.dependency 'DcuiSchema', '2.12.0'
   s.dependency 'RoktContracts', '>= 2.1.0', '< 3.0'
-  s.dependency 'RoktUXHelper', '>= 2.2.0', '< 3.0'
+  s.dependency 'RoktUXHelper', '>= 2.2.1', '< 3.0'
 end

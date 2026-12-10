@@ -21,7 +21,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/ROKT/rokt-contracts-apple.git", .upToNextMajor(from: "2.1.0")),
-        .package(url: "https://github.com/ROKT/rokt-ux-helper-ios.git", from: "2.2.0"),
+        .package(url: "https://github.com/ROKT/rokt-ux-helper-ios.git", from: "2.2.1"),
         .package(url: "https://github.com/ROKT/dcui-swift-schema.git", exact: "2.12.0"),
         .package(url: "https://github.com/WeTransfer/Mocker.git", .upToNextMajor(from: "2.0.0")),
         .package(url: "https://github.com/surpher/PactSwift.git", .upToNextMajor(from: "1.2.0"))
