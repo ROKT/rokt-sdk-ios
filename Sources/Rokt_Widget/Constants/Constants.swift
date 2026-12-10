@@ -9,7 +9,7 @@ var baseURL: String {
 
 // MARK: - Library details
 
-let libraryVersion = "5.6.1"
+let libraryVersion = "5.6.2"
 
 // MARK: - Timings API keys
 
