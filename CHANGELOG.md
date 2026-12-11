@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ## [Unreleased]
 
+## [5.6.3] - 2026-12-11
+
+### Core
+
+#### Fixed
+
+- Pin the example app's payment extension to 5.x, not the current release
+
+#### Changed
+
+- Remove Dependabot config from the private-source public mirrors
+- Wait for the commit's pact before the release contract check
+- Stop publishing and checking the pact from GitHub Actions
+
+### Kits
+
+#### Kits
+
+##### Changed
+
+- Retire CocoaPods lint and publishing
+
+#### Rokt-payment-extension-ios
+
+##### Fixed
+
+- Require RoktUXHelper 2.2.1 and RoktContracts 2.1.0
+
+##### Changed
+
+- Release v5.6.2
+
 ## [5.6.2] - 2026-12-10
 
 ### Core
@@ -796,7 +828,8 @@ For a complete migration walkthrough with before/after code examples, see the [v
 - Fix threading crash in BaseDependencyInjection sharedItems
 - Open linked URLs from bottomsheet in full-screen height
 
-[unreleased]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.2...HEAD
+[unreleased]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.3...HEAD
+[5.6.3]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.1...5.6.3
 [5.6.2]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.1...5.6.2
 [5.6.1]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.0...5.6.1
 [5.6.0]: https://github.com/ROKT/rokt-sdk-ios/compare/5.5.6...5.6.0
