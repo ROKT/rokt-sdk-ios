@@ -55,85 +55,9 @@ jobs:
           set -euo pipefail
           echo "version=$(head -n 1 VERSION | tr -d '\r\n ')" >> "$GITHUB_OUTPUT"
 
-  contract-verified:
-    name: Contract verified vs production
-    needs: detect
-    if: needs.detect.outputs.release == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 50 # 30-minute pact wait, then can-i-deploy retries for up to 10 minutes
-    # Blocking: refuse to release unless this commit's consumer contract is verified against production. Changes
-    # reach this branch as pushes, so the pull request check in pact-consumer.yml never runs. pact-consumer.yml
-    # publishes every pushed commit's pact in parallel with this run, so first wait for the broker to know this
-    # commit: can-i-deploy retries only while a known version's result is unknown, and fails at once on a version
-    # the broker has never seen.
-    environment: pact-publish
-    steps:
-      - name: Wait for this commit's pact
-        env:
-          PACT_BROKER_BASE_URL: ${{ vars.PACT_BROKER_BASE_URL }}
-          PACT_BROKER_USERNAME: ${{ vars.PACT_BROKER_USERNAME }}
-          PACT_BROKER_PASSWORD: ${{ secrets.PACT_BROKER_PASSWORD }}
-          PACT_VERSION: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          url="${PACT_BROKER_BASE_URL%/}/pacticipants/rokt-sdk-ios/versions/${PACT_VERSION}"
-          # Credentials go to curl on stdin so they never appear in the process list; escape them for its config syntax.
-          credentials="${PACT_BROKER_USERNAME}:${PACT_BROKER_PASSWORD}"
-          credentials="${credentials//\\/\\\\}"
-          credentials="${credentials//\"/\\\"}"
-          # Bound the wait by elapsed time, not attempts, so slow broker responses cannot eat can-i-deploy's budget.
-          deadline=$((SECONDS + 30 * 60))
-          attempt=0
-          while :; do
-            attempt=$((attempt + 1))
-            status=$(printf 'user = "%s"\n' "${credentials}" |
-              curl --config - --silent --max-time 20 --output /dev/null --write-out '%{http_code}' "${url}") ||
-              status="curl-error-$?"
-            case "${status}" in
-              200)
-                echo "The broker has the pact for ${PACT_VERSION}."
-                exit 0
-                ;;
-              404 | 5?? | curl-error-*) ;;
-              *)
-                echo "::error::Unexpected HTTP ${status} from the pact broker."
-                exit 1
-                ;;
-            esac
-            if ((SECONDS + 30 > deadline)); then
-              break
-            fi
-            echo "Attempt ${attempt}: no pact for ${PACT_VERSION} yet (${status}); waiting 30s."
-            sleep 30
-          done
-          echo "::error::No pact was published for ${PACT_VERSION} within 30 minutes. Check the Pact Consumer run for this commit, then re-run this job."
-          exit 1
-
-      - name: Check provider verification
-        env:
-          PACT_BROKER_BASE_URL: ${{ vars.PACT_BROKER_BASE_URL }}
-          PACT_BROKER_USERNAME: ${{ vars.PACT_BROKER_USERNAME }}
-          PACT_BROKER_PASSWORD: ${{ secrets.PACT_BROKER_PASSWORD }}
-          PACT_VERSION: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          # renovate: datasource=docker depName=pactfoundation/pact-cli
-          PACT_CLI_IMAGE="pactfoundation/pact-cli:1.5.0.4@sha256:4708c3d61157bff90082a483e4ff70541eb66f951eb3e218ea3e80a557abd170"
-          docker run --rm \
-            -e PACT_BROKER_BASE_URL \
-            -e PACT_BROKER_USERNAME \
-            -e PACT_BROKER_PASSWORD \
-            "${PACT_CLI_IMAGE}" \
-            broker can-i-deploy \
-              --pacticipant rokt-sdk-ios \
-              --version "${PACT_VERSION}" \
-              --to-environment production \
-              --retry-while-unknown 60 \
-              --retry-interval 10
-
   create-release:
     name: Create GitHub release (Rokt-Widget)
-    needs: [detect, contract-verified]
+    needs: detect
     if: needs.detect.outputs.release == 'true'
     runs-on: macos-latest
     # Every publishing job needs this one, so a branch the environment does not list is refused

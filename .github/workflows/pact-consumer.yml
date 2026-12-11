@@ -1,9 +1,9 @@
 name: Pact Consumer
 
-# Generates the consumer pact on every PR, publishes it to the broker on
-# same-repo PR pushes and pushes to main/maintenance/*, then runs a blocking
-# contract check against production. Release – Draft runs the same check
-# before opening a release PR.
+# Runs the consumer contract tests (PactSwift) on every PR and on pushes to
+# main/maintenance/*, and keeps the generated pact as a build artifact.
+# Publishing the pact and checking it against production are moving to
+# internal CI; until that lands, no workflow here does either.
 
 on:
   pull_request:
@@ -14,46 +14,14 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read # paths-filter lists changed files via the PR files API
 
 concurrency:
   # A PR's newer push cancels its older run. Each push to main/maintenance/* gets
-  # its own group, so every pushed commit publishes the pact Release – Publish checks.
+  # its own group, so every pushed commit runs the contract tests.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
-  detect-changes:
-    name: Detect Contract Changes
-    runs-on: ubuntu-latest
-    outputs:
-      contract: ${{ steps.filter.outputs.contract }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          # paths-filter needs history to diff against the previous commit on push.
-          fetch-depth: 0
-
-      - name: Filter contract paths
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
-        id: filter
-        with:
-          filters: |
-            contract:
-              - 'Sources/Rokt_Widget/Networking/OffersClient.swift'
-              - 'Sources/Rokt_Widget/Networking/TxnEventsClient.swift'
-              - 'Sources/Rokt_Widget/Networking/TxnInitClient.swift'
-              - 'Sources/Rokt_Widget/Networking/TxnRequestHeaders.swift'
-              - 'Sources/Rokt_Widget/Networking/HTTPClient/**'
-              - 'Sources/Rokt_Widget/Networking/HTTPHeader.swift'
-              - 'Sources/Rokt_Widget/Models/SelectResponse.swift'
-              - 'Sources/Rokt_Widget/Models/Event/TxnEventModels.swift'
-              - 'Tests/ContractTests/**'
-              - 'Package.swift'
-              - '.github/workflows/pact-consumer.yml'
-
   consumer-test:
     name: Consumer Test (PactSwift)
     runs-on: macos-latest
@@ -99,90 +67,3 @@ jobs:
           path: ${{ runner.temp }}/pacts/
           retention-days: 14
           if-no-files-found: error
-
-  publish:
-    name: Publish to Broker
-    needs: [consumer-test, detect-changes]
-    # Every push to main/maintenance/* (via on.push.branches), so each pushed
-    # commit has a pact that Release – Publish can check, and same-repo
-    # (non-fork) PR pushes with contract changes. Skip Dependabot: its secret
-    # store has no pact-publish environment credentials.
-    if: |
-      github.actor != 'dependabot[bot]'
-      && (
-        github.event_name == 'push'
-        || (
-          github.event_name == 'pull_request'
-          && needs.detect-changes.outputs.contract == 'true'
-          && github.event.pull_request.head.repo.full_name == github.repository
-        )
-      )
-    runs-on: ubuntu-latest
-    environment: pact-publish
-    steps:
-      - name: Download pact JSON
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: pact-json
-          path: pacts/
-
-      - name: Publish to pact broker
-        env:
-          PACT_BROKER_BASE_URL: ${{ vars.PACT_BROKER_BASE_URL }}
-          PACT_BROKER_USERNAME: ${{ vars.PACT_BROKER_USERNAME }}
-          PACT_BROKER_PASSWORD: ${{ secrets.PACT_BROKER_PASSWORD }}
-          GITHUB_SHA: ${{ github.sha }}
-          # On PR runs `github.head_ref` is the source branch; on main pushes
-          # it's empty and falls through to `github.ref_name` ("main").
-          PACT_BRANCH: ${{ github.head_ref || github.ref_name }}
-          BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-
-          if [ -z "${PACT_BROKER_BASE_URL:-}" ] || [ -z "${PACT_BROKER_USERNAME:-}" ] || [ -z "${PACT_BROKER_PASSWORD:-}" ]; then
-            echo "::error::Broker credentials are not set." >&2
-            exit 1
-          fi
-
-          # renovate: datasource=docker depName=pactfoundation/pact-cli
-          PACT_CLI_IMAGE="pactfoundation/pact-cli:1.5.0.4@sha256:4708c3d61157bff90082a483e4ff70541eb66f951eb3e218ea3e80a557abd170"
-          docker run --rm \
-            -v "${PWD}/pacts:/pacts" \
-            -e PACT_BROKER_BASE_URL \
-            -e PACT_BROKER_USERNAME \
-            -e PACT_BROKER_PASSWORD \
-            "${PACT_CLI_IMAGE}" \
-            broker publish /pacts \
-              --consumer-app-version "${GITHUB_SHA}" \
-              --branch "${PACT_BRANCH}" \
-              --tag "forward-looking" \
-              --build-url "${BUILD_URL}"
-
-  contract-verified:
-    name: Contract verified vs production
-    needs: [publish]
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    # Blocking merge gate: the published consumer contract must be verified
-    # against the provider version currently in production.
-    environment: pact-publish
-    steps:
-      - name: Check provider verification
-        env:
-          PACT_BROKER_BASE_URL: ${{ vars.PACT_BROKER_BASE_URL }}
-          PACT_BROKER_USERNAME: ${{ vars.PACT_BROKER_USERNAME }}
-          PACT_BROKER_PASSWORD: ${{ secrets.PACT_BROKER_PASSWORD }}
-          GITHUB_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          # renovate: datasource=docker depName=pactfoundation/pact-cli
-          PACT_CLI_IMAGE="pactfoundation/pact-cli:1.5.0.4@sha256:4708c3d61157bff90082a483e4ff70541eb66f951eb3e218ea3e80a557abd170"
-          docker run --rm \
-            -e PACT_BROKER_BASE_URL \
-            -e PACT_BROKER_USERNAME \
-            -e PACT_BROKER_PASSWORD \
-            "${PACT_CLI_IMAGE}" \
-            broker can-i-deploy \
-              --pacticipant rokt-sdk-ios \
-              --version "${GITHUB_SHA}" \
-              --to-environment production
