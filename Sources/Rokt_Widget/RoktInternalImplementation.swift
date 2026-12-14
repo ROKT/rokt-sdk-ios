@@ -144,6 +144,19 @@ class RoktInternalImplementation {
     private var clientTimeoutMilliseconds: Double = RoktInternalImplementation.defaultTimeoutMilliseconds
     private var defaultLaunchDelayMilliseconds: Double = RoktInternalImplementation.defaultDelay
     private var isExecuting = false
+    private var lastExecuteAccepted = false
+    private let executeIdleObserversLock = NSLock()
+    private struct ExecuteIdleObserver {
+        let tagId: String?
+        let sessionGeneration: UInt64
+        let handler: () -> Void
+    }
+
+    private var _sessionGeneration: UInt64 = 0
+    internal var sessionGeneration: UInt64 {
+        executeIdleObserversLock.withLock { _sessionGeneration }
+    }
+    private var executeIdleObservers: [ExecuteIdleObserver] = []
     private var placements: [String: RoktEmbeddedView]?
 
     // Caching is disabled by default when no CacheConfig is provided to the Builder.
@@ -213,6 +226,7 @@ class RoktInternalImplementation {
 
     // to hold RoktLayout for SwiftUI integration
     private var _swiftUiExecuteLayout: Any?
+    private var _swiftUiExecuteLayoutIsReplaceable = true
 
     private var swiftUiExecuteLayout: LayoutLoader? {
         return _swiftUiExecuteLayout as? LayoutLoader
@@ -550,7 +564,11 @@ class RoktInternalImplementation {
             showNow(layoutPage: layoutPage,
                     startDate: payload.startDate,
                     selectionId: payload.selectionId)
+        } else {
+            _swiftUiExecuteLayout = nil
+            _swiftUiExecuteLayoutIsReplaceable = true
         }
+        notifyExecuteIdleObservers()
     }
 
     private func showNow(layoutPage: LayoutPageExecutePayload,
@@ -558,8 +576,70 @@ class RoktInternalImplementation {
                          selectionId: String) {
         pendingPayload = nil
         roktEvent?(RoktEvent.HideLoadingIndicator())
+
+        if let swiftUiExecuteLayout,
+           let presentationObserver = swiftUiExecuteLayout as? DeferredLayoutPresentationObserving {
+            let layoutLoader = swiftUiExecuteLayout
+            let uxConfig = roktConfig.getUXConfig()
+            let eventCallback = roktEvent
+            placements = nil
+            _swiftUiExecuteLayout = nil
+            _swiftUiExecuteLayoutIsReplaceable = true
+
+            let presentDeferredLayout = { [weak self] in
+                guard let self else { return }
+                guard presentationObserver.canAcceptPresentation() else {
+                    self.removeEventHandler(for: selectionId)
+                    return
+                }
+                let uxHelper = RoktUX()
+                self.initialStateBag(uxHelper: uxHelper, selectionId: selectionId, onRoktEvent: eventCallback)
+                let syncFailureLock = NSLock()
+                var syncLayoutFailureCount = 0
+                uxHelper.loadLayout(
+                    startDate: startDate,
+                    pageModel: layoutPage.pageModel,
+                    layoutPluginViewStates: layoutPage.cacheProperties?.pluginViewStates,
+                    defaultLayoutLoader: layoutLoader,
+                    config: uxConfig,
+                    onEmbeddedSizeChange: { [weak self] selectedPlacementName, widgetHeight in
+                        self?.callOnEmbeddedSizeChange(selectionId,
+                                                       selectedPlacementName: selectedPlacementName,
+                                                       widgetHeight: widgetHeight)
+                    },
+                    onRoktUXEvent: { [weak self] uxEvent in
+                        if uxEvent is RoktUXEvent.LayoutFailure {
+                            syncFailureLock.withLock {
+                                syncLayoutFailureCount += 1
+                            }
+                        }
+                        self?.callOnRoktUXEvent(selectionId, uxEvent: uxEvent)
+                    },
+                    onRoktPlatformEvent: { [weak self] payload in
+                        self?.processedEvents?.process(payload,
+                                                       executeId: selectionId,
+                                                       cacheProperties: layoutPage.cacheProperties)
+                    },
+                    onPluginViewStateChange: { pluginViewState in
+                        layoutPage.cacheProperties?.onPluginViewStateChange?(pluginViewState)
+                    }
+                )
+                let failureCount = syncFailureLock.withLock { syncLayoutFailureCount }
+                let layoutPluginCount = layoutPage.pageModel.layoutPlugins?.count ?? 0
+                if layoutPluginCount > 0 && failureCount < layoutPluginCount {
+                    presentationObserver.markPresentationStarted()
+                }
+            }
+            if Thread.isMainThread {
+                presentDeferredLayout()
+            } else {
+                DispatchQueue.main.async(execute: presentDeferredLayout)
+            }
+            return
+        }
+
         let uxHelper = RoktUX()
-        initialStateBag(uxHelper: uxHelper, selectionId: selectionId)
+        initialStateBag(uxHelper: uxHelper, selectionId: selectionId, onRoktEvent: roktEvent)
 
         if let swiftUiExecuteLayout {
             uxHelper.loadLayout(
@@ -611,6 +691,7 @@ class RoktInternalImplementation {
 
         placements = nil
         _swiftUiExecuteLayout = nil
+        _swiftUiExecuteLayoutIsReplaceable = true
     }
 
     // Determines and schedules the appropriate time to show the widget
@@ -647,13 +728,15 @@ class RoktInternalImplementation {
         RoktLogger.shared.verbose(callStack)
     }
 
-    private func initialStateBag(uxHelper: AnyObject? = nil, selectionId: String? = nil) {
+    private func initialStateBag(uxHelper: AnyObject? = nil,
+                                 selectionId: String? = nil,
+                                 onRoktEvent: ((RoktEvent) -> Void)?) {
         let executeId = selectionId ?? UUID().uuidString
         stateManager.addState(
             id: executeId,
             state: ExecuteStateBag(
                 uxHelper: uxHelper,
-                onRoktEvent: roktEvent
+                onRoktEvent: onRoktEvent
             )
         )
     }
@@ -703,6 +786,13 @@ class RoktInternalImplementation {
         eventHandlersLock.unlock()
 
         cancelPendingSizeChanges()
+    }
+
+    private func invalidateDeferredSessionState() {
+        executeIdleObserversLock.withLock {
+            _sessionGeneration &+= 1
+            executeIdleObservers.removeAll()
+        }
     }
 
     private func takePendingSizeChange(for key: SizeChangeKey) -> DispatchWorkItem? {
@@ -788,6 +878,7 @@ class RoktInternalImplementation {
             callOnUnLoad(executeId)
             placements = nil
             _swiftUiExecuteLayout = nil
+            _swiftUiExecuteLayoutIsReplaceable = true
         } else if (uxEvent as? RoktUXEvent.LayoutInteractive) != nil {
             // Track placement load (count gates clearCallBacks).
             callOnLoad(executeId)
@@ -1176,15 +1267,41 @@ class RoktInternalImplementation {
     }
 
     private func conclude(withFailure: Bool = false, executeId: String? = nil) {
-        roktEvent?(RoktEvent.HideLoadingIndicator())
-
-        if withFailure {
-            roktEvent?(RoktEvent.PlacementFailure(identifier: nil))
-        }
-
+        let failureHandler = roktEvent
         clearCallBacks()
+        _swiftUiExecuteLayout = nil
+        _swiftUiExecuteLayoutIsReplaceable = true
         if let executeId {
             removeEventHandler(for: executeId)
+        }
+
+        failureHandler?(RoktEvent.HideLoadingIndicator())
+
+        if withFailure {
+            failureHandler?(RoktEvent.PlacementFailure(identifier: nil))
+        }
+
+        notifyExecuteIdleObservers()
+    }
+
+    private func notifyExecuteIdleObservers() {
+        let hasObservers = executeIdleObserversLock.withLock { !executeIdleObservers.isEmpty }
+        guard hasObservers else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.drainNextExecuteIdleObserver()
+        }
+    }
+
+    private func drainNextExecuteIdleObserver() {
+        while true {
+            let next: ExecuteIdleObserver? =
+                executeIdleObserversLock.withLock {
+                    guard !isExecuting, !executeIdleObservers.isEmpty else { return nil }
+                    return executeIdleObservers.removeFirst()
+                }
+            guard let next else { return }
+            guard next.tagId == roktTagId, next.sessionGeneration == sessionGeneration else { continue }
+            next.handler()
         }
     }
 
@@ -1590,6 +1707,7 @@ class RoktInternalImplementation {
     /// then is the session wiped, synchronously, so the next placement cannot rehydrate it.
     private func endSession() {
         EventQueue.flush()
+        invalidateDeferredSessionState()
         TxnSessionManager.clearPersistedSession(store: txnSessionStore)
         // The cached experience was fetched inside the dropped session, so it goes with it.
         ExperienceCacheManager.clearCache()
@@ -1631,6 +1749,26 @@ class RoktInternalImplementation {
         placementOptions: RoktPlacementOptions? = nil,
         onRoktEvent: ((RoktEvent) -> Void)? = nil
     ) {
+        performExecute(
+            viewName: viewName,
+            attributes: attributes,
+            placements: placements,
+            config: config,
+            placementOptions: placementOptions,
+            onRoktEvent: onRoktEvent,
+            expectedSessionGeneration: nil
+        )
+    }
+
+    private func performExecute(
+        viewName: String? = nil,
+        attributes: [String: String],
+        placements: [String: RoktEmbeddedView]? = nil,
+        config: RoktConfig?,
+        placementOptions: RoktPlacementOptions? = nil,
+        onRoktEvent: ((RoktEvent) -> Void)? = nil,
+        expectedSessionGeneration: UInt64?
+    ) {
         let composedEventHandler: (RoktEvent) -> Void = { event in
             onRoktEvent?(event)
             self.sentEventToListeners(viewName: viewName, roktEvent: event)
@@ -1669,6 +1807,9 @@ class RoktInternalImplementation {
             preExecuteFailureHandler()
             return
         }
+        if let expectedSessionGeneration, expectedSessionGeneration != sessionGeneration {
+            return
+        }
         // Latched once per execute, after the guard so a rejected call does not consume it. It gates
         // the experience response read; view state is only restored along with a response read from
         // the cache, so a suppressed read suppresses both.
@@ -1704,6 +1845,7 @@ class RoktInternalImplementation {
         self.placements = placements
         let startDate = Date()
         if let tagId = roktTagId {
+            lastExecuteAccepted = true
             composedEventHandler(RoktEvent.ShowLoadingIndicator())
             setSharedItems(attributes: attributes,
                            onRoktEvent: composedEventHandler, config: config)
@@ -1711,6 +1853,11 @@ class RoktInternalImplementation {
 
             if #available(iOS 15, *) {
                 FontManager.reRegisterFonts {
+                    if let expectedSessionGeneration, expectedSessionGeneration != self.sessionGeneration {
+                        self.isExecuting = false
+                        self.conclude(withFailure: false, executeId: selectionId)
+                        return
+                    }
                     // use the available cached experience
                     let cacheAttributes = self.effectiveCacheAttributes(
                         for: attributes,
@@ -1754,6 +1901,12 @@ class RoktInternalImplementation {
                         let onSuccess: (String?) -> Void = { page in
                             onExperiencesRequestEnd()
                             self.isExecuting = false
+
+                            if let expectedSessionGeneration,
+                               expectedSessionGeneration != self.sessionGeneration {
+                                self.conclude(withFailure: false, executeId: selectionId)
+                                return
+                            }
 
                             guard let page else {
                                 self.conclude(withFailure: true, executeId: selectionId)
@@ -1837,11 +1990,14 @@ class RoktInternalImplementation {
         } else {
             isExecuting = false
             RoktLogger.shared.error("SDK is not initialized - cannot execute")
-            composedEventHandler(RoktEvent.PlacementFailure(identifier: nil))
             clearCallBacks()
+            _swiftUiExecuteLayout = nil
+            _swiftUiExecuteLayoutIsReplaceable = true
+            composedEventHandler(RoktEvent.PlacementFailure(identifier: nil))
             RoktAPIHelper.sendDiagnostics(message: Self.notInitializedDiagnosticCode,
                                           callStack: isInitFailedForFont ? Self.fontFailedError : Self.initFailedError,
                                           severity: .info)
+            notifyExecuteIdleObservers()
         }
     }
 
@@ -1967,30 +2123,89 @@ class RoktInternalImplementation {
         }
     }
 
+    @discardableResult
     func swiftUiExecute(
         viewName: String? = nil,
         attributes: [String: String],
         layout: LayoutLoader? = nil,
         config: RoktConfig? = nil,
         placementOptions: RoktPlacementOptions? = nil,
-        onRoktEvent: ((RoktEvent) -> Void)? = nil
-    ) {
+        onRoktEvent: ((RoktEvent) -> Void)? = nil,
+        replaceInFlightLayout: Bool = true,
+        onIdleRetry: (() -> Void)? = nil,
+        expectedSessionGeneration: UInt64? = nil
+    ) -> Bool {
         RoktAPIHelper.logApiCalled(Self.apiLayoutCode, [
             "hasConfig": "\(config != nil)",
             "colorMode": config?.colorModeDiagnosticValue ?? "none",
             "cacheEnabled": "\(config?.cacheConfig.isCacheEnabled() == true)",
             "attributeCount": "\(attributes.count)"
         ])
-        _swiftUiExecuteLayout = layout
-        execute(
+        enum SwiftUiExecuteGate {
+            case staleSession
+            case busy
+            case ready
+        }
+        let gate: SwiftUiExecuteGate = executeIdleObserversLock.withLock {
+            if let expectedSessionGeneration, expectedSessionGeneration != _sessionGeneration {
+                return .staleSession
+            }
+            if isExecuting {
+                if let onIdleRetry {
+                    executeIdleObservers.append(ExecuteIdleObserver(
+                        tagId: roktTagId,
+                        sessionGeneration: _sessionGeneration,
+                        handler: onIdleRetry
+                    ))
+                }
+                return .busy
+            }
+            return .ready
+        }
+        switch gate {
+        case .staleSession:
+            return false
+        case .busy:
+            if replaceInFlightLayout && _swiftUiExecuteLayoutIsReplaceable {
+                _swiftUiExecuteLayout = layout
+            }
+            if onIdleRetry != nil {
+                return false
+            }
+            performExecute(
+                viewName: viewName,
+                attributes: attributes,
+                config: config,
+                placementOptions: placementOptions,
+                onRoktEvent: { roktEvent in
+                    onRoktEvent?(roktEvent)
+                },
+                expectedSessionGeneration: expectedSessionGeneration
+            )
+            return false
+        case .ready:
+            break
+        }
+        if isInitialized {
+            _swiftUiExecuteLayout = layout
+            _swiftUiExecuteLayoutIsReplaceable = replaceInFlightLayout
+        }
+        lastExecuteAccepted = false
+        performExecute(
             viewName: viewName,
             attributes: attributes,
             config: config,
             placementOptions: placementOptions,
-            onRoktEvent: {roktEvent in
+            onRoktEvent: { roktEvent in
                 onRoktEvent?(roktEvent)
-            }
+            },
+            expectedSessionGeneration: expectedSessionGeneration
         )
+        if !lastExecuteAccepted {
+            _swiftUiExecuteLayout = nil
+            _swiftUiExecuteLayoutIsReplaceable = true
+        }
+        return lastExecuteAccepted
     }
 
     internal func executeFailureHandler(_ error: Error,
@@ -2036,6 +2251,14 @@ class RoktInternalImplementation {
             return
         }
 
+        let persistedSessionId: String? = {
+            let store = UserDefaultsTxnSessionStore()
+            guard TxnSessionPersistence.isBound(to: roktTagId, store: store) else {
+                return nil
+            }
+            return TxnSessionPersistence.readRaw(store: store).sessionId
+        }()
+        let previousSessionId = persistedSessionId ?? sessionManager.getCurrentSessionIdWithoutExpiring()
         let expiresAtMs = Self.resolvedPartnerExpiresAtMilliseconds(session.expiresAt?.int64Value)
         let sessionToken = TxnSessionToken(token: session.sessionToken, expiresAt: expiresAtMs)
         TxnSessionPersistence.seed(
@@ -2044,6 +2267,9 @@ class RoktInternalImplementation {
             sessionToken: sessionToken
         )
         sessionManager.updateSessionId(newSessionId: session.sessionId)
+        if previousSessionId != session.sessionId {
+            invalidateDeferredSessionState()
+        }
     }
 
     func getSession() -> RoktSession? {
