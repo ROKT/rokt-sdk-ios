@@ -1,4 +1,5 @@
 import UIKit
+internal import RoktUXHelper
 
 typealias ResponseHeaders = [AnyHashable: Any]
 
@@ -17,6 +18,7 @@ class NetworkingHelper {
 
     internal var httpClient: HTTPClientAdapter!
     internal var mParticleKitDetails: MParticleKitDetails?
+    internal var mParticleWrapperSdkVersion: String?
 
     private init() {
         self.httpClient = createHTTPClient()
@@ -38,6 +40,36 @@ class NetworkingHelper {
 
     class func updateMParticleKitDetails(mParticleKitDetails: MParticleKitDetails) {
         shared.mParticleKitDetails = mParticleKitDetails
+    }
+
+    class func updateMParticleWrapperSdkVersion(_ wrapperSdkVersion: String?) {
+        shared.mParticleWrapperSdkVersion = sanitizedHeaderValue(wrapperSdkVersion)
+    }
+
+    private static let maxVersionHeaderLength = 64
+
+    // Wrapper versions come from host code; a control character or newline would make URLSession drop the request.
+    class internal func sanitizedHeaderValue(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let printable = value.unicodeScalars.filter { $0.isASCII && $0.value >= 0x20 && $0.value < 0x7F }
+        let trimmed = String(String.UnicodeScalarView(printable))
+            .trimmingCharacters(in: .whitespaces)
+            .prefix(maxVersionHeaderLength)
+        return trimmed.isEmpty ? nil : String(trimmed)
+    }
+
+    /// Versions of everything in the integration chain: the UX helper always, and the mParticle SDK, kit and
+    /// wrapper versions only when Rokt is loaded through the mParticle kit.
+    class internal func versionHeaders() -> [String: String] {
+        var headers: [String: String] = [RoktHeaderKeys.uxHelperVersion: RoktUX.version]
+        guard let mParticleKitDetails = shared.mParticleKitDetails else { return headers }
+
+        headers[RoktHeaderKeys.mParticleSdkVersion] = mParticleKitDetails.sdkVersion
+        headers[RoktHeaderKeys.mParticleKitVersion] = mParticleKitDetails.kitVersion
+        if let wrapperSdkVersion = shared.mParticleWrapperSdkVersion {
+            headers[RoktHeaderKeys.mParticleWrapperSdkVersion] = wrapperSdkVersion
+        }
+        return headers
     }
 
     class func performPost(url: String,
@@ -106,9 +138,8 @@ class NetworkingHelper {
             }
         }
 
-        if let mParticleKitDetails = shared.mParticleKitDetails {
-            headersDict.updateValue(mParticleKitDetails.sdkVersion, forKey: RoktHeaderKeys.mParticleSdkVersion)
-            headersDict.updateValue(mParticleKitDetails.kitVersion, forKey: RoktHeaderKeys.mParticleKitVersion)
+        for (key, value) in versionHeaders() {
+            headersDict.updateValue(value, forKey: key)
         }
 
         headersDict.updateValue(HTTPHeader.Value.applicationJSON, forKey: HTTPHeader.accept)
@@ -140,6 +171,8 @@ class NetworkingHelper {
         if let version = Bundle.main.infoDictionary?[bundleShortVersionKey] as? String {
             headers[RoktHeaderKeys.packageVersion] = version
         }
+        headers[RoktHeaderKeys.sdkFrameworkType] = Rokt.shared.roktImplementation.frameworkType.toString
+        headers.merge(versionHeaders()) { _, version in version }
         return headers
     }
 

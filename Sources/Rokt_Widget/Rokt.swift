@@ -15,6 +15,16 @@ internal import RoktUXHelper
         shared.roktImplementation.setFrameworkType(frameworkType)
     }
 
+    /// Rokt internal: sets the wrapper framework and its version when integrating via the mParticle kit.
+    ///
+    /// - Parameters:
+    ///   - frameworkType: The cross-platform wrapper the app uses
+    ///   - wrapperSdkVersion: The version of the mParticle wrapper SDK, sent as `rokt-mparticle-wrapper-sdk-version`
+    ///     while Rokt is loaded through the mParticle kit
+    public static func setFrameworkType(frameworkType: RoktFrameworkType, wrapperSdkVersion: String) {
+        shared.roktImplementation.setFrameworkType(frameworkType, wrapperSdkVersion: wrapperSdkVersion)
+    }
+
     /// Rokt internal developer facing initializer when integrating via the MParticle kit
     ///
     /// - Parameters:
@@ -26,6 +36,32 @@ internal import RoktUXHelper
         mParticleSdkVersion: String,
         mParticleKitVersion: String
     ) {
+        initWith(
+            roktTagId: roktTagId,
+            mParticleSdkVersion: mParticleSdkVersion,
+            mParticleKitVersion: mParticleKitVersion,
+            mParticleWrapperSdkVersion: nil
+        )
+    }
+
+    /// Rokt internal developer facing initializer when integrating via the mParticle kit inside a wrapper SDK
+    ///
+    /// - Parameters:
+    ///   - roktTagId: The tag id provided by Rokt, associated with your account.
+    ///   - mParticleSdkVersion: The version of the mParticle SDK used to load Rokt mParticle kit
+    ///   - mParticleKitVersion: The version of the mParticle kit used to load Rokt
+    ///   - mParticleWrapperSdkVersion: The version of the mParticle wrapper SDK (React Native, Cordova, Flutter,
+    ///     MAUI), or nil when the app uses the mParticle SDK directly
+    public static func initWith(
+        roktTagId: String,
+        mParticleSdkVersion: String,
+        mParticleKitVersion: String,
+        mParticleWrapperSdkVersion: String?
+    ) {
+        if let mParticleWrapperSdkVersion {
+            NetworkingHelper.updateMParticleWrapperSdkVersion(mParticleWrapperSdkVersion)
+        }
+
         let mParticleKitDetails = MParticleKitDetails(
             sdkVersion: mParticleSdkVersion,
             kitVersion: mParticleKitVersion

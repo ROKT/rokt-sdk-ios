@@ -120,6 +120,35 @@ class TestRokt: XCTestCase {
         XCTAssertTrue(initStatus)
     }
 
+    func test_initWith_mParticleWrapperSdkVersion_setsWrapperVersion() {
+        NetworkingHelper.shared.mParticleWrapperSdkVersion = nil
+        defer { NetworkingHelper.shared.mParticleWrapperSdkVersion = nil }
+
+        Rokt.initWith(
+            roktTagId: "12345",
+            mParticleSdkVersion: "1.2.3",
+            mParticleKitVersion: "4.5.6",
+            mParticleWrapperSdkVersion: "7.8.9"
+        )
+
+        XCTAssertEqual(NetworkingHelper.shared.mParticleKitDetails?.sdkVersion, "1.2.3")
+        XCTAssertEqual(NetworkingHelper.shared.mParticleWrapperSdkVersion, "7.8.9")
+    }
+
+    func test_initWith_withoutWrapperVersion_keepsVersionSetEarlier() {
+        NetworkingHelper.shared.mParticleWrapperSdkVersion = nil
+        defer {
+            NetworkingHelper.shared.mParticleWrapperSdkVersion = nil
+            Rokt.setFrameworkType(frameworkType: .iOS)
+        }
+        Rokt.setFrameworkType(frameworkType: .Flutter, wrapperSdkVersion: "2.3.1")
+
+        Rokt.initWith(roktTagId: "12345", mParticleSdkVersion: "1.2.3", mParticleKitVersion: "4.5.6")
+
+        XCTAssertEqual(NetworkingHelper.shared.mParticleWrapperSdkVersion, "2.3.1")
+        XCTAssertEqual(Rokt.shared.roktImplementation.frameworkType, .Flutter)
+    }
+
     func testProcessLayoutPageExecutePayload_noPlugins_sessionIdIsSaved() {
         // Arrange
         let roktInternalImplementation = RoktInternalImplementation()

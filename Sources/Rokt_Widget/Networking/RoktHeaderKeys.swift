@@ -10,4 +10,7 @@ struct RoktHeaderKeys {
     static let packageVersion = "rokt-package-version"
     static let mParticleSdkVersion = "rokt-mparticle-sdk-version"
     static let mParticleKitVersion = "rokt-mparticle-kit-version"
+    static let mParticleWrapperSdkVersion = "rokt-mparticle-wrapper-sdk-version"
+    static let uxHelperVersion = "rokt-ux-helper-version"
+    static let sdkFrameworkType = "rokt-sdk-framework-type"
 }

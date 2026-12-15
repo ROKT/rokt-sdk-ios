@@ -413,6 +413,18 @@ class RoktInternalImplementation {
         logApiCallBuffered(Self.apiSetFrameworkTypeCode, ["frameworkType": frameworkType.toString])
     }
 
+    func setFrameworkType(_ frameworkType: RoktFrameworkType, wrapperSdkVersion: String) {
+        self.frameworkType = frameworkType
+        NetworkingHelper.updateMParticleWrapperSdkVersion(wrapperSdkVersion)
+        logApiCallBuffered(
+            Self.apiSetFrameworkTypeCode,
+            [
+                "frameworkType": frameworkType.toString,
+                "wrapperSdkVersion": NetworkingHelper.shared.mParticleWrapperSdkVersion ?? ""
+            ]
+        )
+    }
+
     private static let lastPrivacyControlSignatureKey = "com.rokt.sdk.lastPrivacyControlSignature"
 
     // The effective opt-outs, so an unset flag and an explicit `false` compare equal.

@@ -1,6 +1,7 @@
 import XCTest
 @testable import Rokt_Widget
 import Mocker
+internal import RoktUXHelper
 
 class TestNetworkingHelper: XCTestCase {
 
@@ -55,6 +56,105 @@ class TestNetworkingHelper: XCTestCase {
 
         XCTAssertEqual(headers[RoktHeaderKeys.mParticleSdkVersion], "1.2.3")
         XCTAssertEqual(headers[RoktHeaderKeys.mParticleKitVersion], "4.5.6")
+    }
+
+    private func resetVersionState() {
+        NetworkingHelper.shared.mParticleKitDetails = nil
+        NetworkingHelper.shared.mParticleWrapperSdkVersion = nil
+        Rokt.shared.roktImplementation.setFrameworkType(.iOS)
+    }
+
+    func test_getCommonHeaders_sendsUXHelperVersion() {
+        resetVersionState()
+        defer { resetVersionState() }
+
+        let headers = NetworkingHelper.getCommonHeaders([:])
+
+        XCTAssertEqual(headers[RoktHeaderKeys.uxHelperVersion], RoktUX.version)
+        XCTAssertFalse(RoktUX.version.isEmpty)
+    }
+
+    func test_getCommonHeaders_withMParticleWrapper_sendsWrapperVersion() {
+        resetVersionState()
+        defer { resetVersionState() }
+        NetworkingHelper.updateMParticleKitDetails(
+            mParticleKitDetails: MParticleKitDetails(sdkVersion: "1.2.3", kitVersion: "4.5.6")
+        )
+        NetworkingHelper.updateMParticleWrapperSdkVersion("7.8.9")
+
+        let headers = NetworkingHelper.getCommonHeaders([:])
+
+        XCTAssertEqual(headers[RoktHeaderKeys.mParticleWrapperSdkVersion], "7.8.9")
+        XCTAssertEqual(headers[RoktHeaderKeys.mParticleSdkVersion], "1.2.3")
+        XCTAssertEqual(headers[RoktHeaderKeys.mParticleKitVersion], "4.5.6")
+        XCTAssertEqual(headers[RoktHeaderKeys.uxHelperVersion], RoktUX.version)
+    }
+
+    func test_getCommonHeaders_withoutMParticleKit_omitsWrapperVersion() {
+        resetVersionState()
+        defer { resetVersionState() }
+        NetworkingHelper.updateMParticleWrapperSdkVersion("7.8.9")
+
+        let headers = NetworkingHelper.getCommonHeaders([:])
+
+        XCTAssertNil(headers[RoktHeaderKeys.mParticleWrapperSdkVersion])
+        XCTAssertNil(headers[RoktHeaderKeys.mParticleSdkVersion])
+        XCTAssertEqual(headers[RoktHeaderKeys.uxHelperVersion], RoktUX.version)
+    }
+
+    func test_getCommonHeaders_withMParticleKitButNoWrapper_omitsWrapperVersion() {
+        resetVersionState()
+        defer { resetVersionState() }
+        NetworkingHelper.updateMParticleKitDetails(
+            mParticleKitDetails: MParticleKitDetails(sdkVersion: "1.2.3", kitVersion: "4.5.6")
+        )
+
+        let headers = NetworkingHelper.getCommonHeaders([:])
+
+        XCTAssertNil(headers[RoktHeaderKeys.mParticleWrapperSdkVersion])
+    }
+
+    func test_txnDeviceHeaders_sendVersionChainAndFrameworkType() {
+        resetVersionState()
+        defer { resetVersionState() }
+        NetworkingHelper.updateMParticleKitDetails(
+            mParticleKitDetails: MParticleKitDetails(sdkVersion: "1.2.3", kitVersion: "4.5.6")
+        )
+        Rokt.setFrameworkType(frameworkType: .ReactNative, wrapperSdkVersion: "7.8.9")
+
+        let headers = NetworkingHelper.txnDeviceHeaders()
+
+        XCTAssertEqual(headers[RoktHeaderKeys.uxHelperVersion], RoktUX.version)
+        XCTAssertEqual(headers[RoktHeaderKeys.mParticleSdkVersion], "1.2.3")
+        XCTAssertEqual(headers[RoktHeaderKeys.mParticleKitVersion], "4.5.6")
+        XCTAssertEqual(headers[RoktHeaderKeys.mParticleWrapperSdkVersion], "7.8.9")
+        XCTAssertEqual(headers[RoktHeaderKeys.sdkFrameworkType], "reactNative")
+    }
+
+    func test_txnDeviceHeaders_withoutMParticleKit_sendOnlyUXHelperVersion() {
+        resetVersionState()
+        defer { resetVersionState() }
+
+        let headers = NetworkingHelper.txnDeviceHeaders()
+
+        XCTAssertEqual(headers[RoktHeaderKeys.uxHelperVersion], RoktUX.version)
+        XCTAssertEqual(headers[RoktHeaderKeys.sdkFrameworkType], "iOS")
+        XCTAssertNil(headers[RoktHeaderKeys.mParticleSdkVersion])
+        XCTAssertNil(headers[RoktHeaderKeys.mParticleWrapperSdkVersion])
+    }
+
+    func test_updateMParticleWrapperSdkVersion_dropsControlCharactersAndBoundsLength() {
+        resetVersionState()
+        defer { resetVersionState() }
+
+        NetworkingHelper.updateMParticleWrapperSdkVersion(" 4.0.1\r\nx-injected: 1 ")
+        XCTAssertEqual(NetworkingHelper.shared.mParticleWrapperSdkVersion, "4.0.1x-injected: 1")
+
+        NetworkingHelper.updateMParticleWrapperSdkVersion(String(repeating: "9", count: 200))
+        XCTAssertEqual(NetworkingHelper.shared.mParticleWrapperSdkVersion?.count, 64)
+
+        NetworkingHelper.updateMParticleWrapperSdkVersion("")
+        XCTAssertNil(NetworkingHelper.shared.mParticleWrapperSdkVersion)
     }
 
     func test_isRetryableStatusCode() {
