@@ -303,7 +303,8 @@ class TestRokt: XCTestCase {
         UserDefaultsTxnSessionStore().setString(String(pastMs), forKey: TxnSessionStoreKeys.expiresAt)
 
         XCTAssertNil(roktInternalImplementation.getSession())
-        XCTAssertNil(UserDefaultsTxnSessionStore().string(forKey: TxnSessionStoreKeys.token))
+        XCTAssertEqual(UserDefaultsTxnSessionStore().string(forKey: TxnSessionStoreKeys.sessionId), "sid")
+        XCTAssertEqual(UserDefaultsTxnSessionStore().string(forKey: TxnSessionStoreKeys.token), "jwt")
     }
 
     /// The store writes its keys one at a time, so a read that lands before the expiry key is written

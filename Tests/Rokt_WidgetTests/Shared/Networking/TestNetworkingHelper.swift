@@ -5,6 +5,8 @@ import Mocker
 class TestNetworkingHelper: XCTestCase {
 
     private static let headerSessionIdKey = "rokt-session-id"
+    private static let headerSessionTokenKey = "rokt-session-token"
+    private static let testCartJWT = "eyJhbGciOiJFUzI1NiJ9.e30.sig1"
 
     private func makeForwardPaymentRequest() -> PurchaseRequest {
         let item = UpsellItem(
@@ -372,15 +374,18 @@ class TestNetworkingHelper: XCTestCase {
         )
     }
 
-    func test_forwardPayment_omitsSessionIdHeader_whenSessionTokenHasExpired() {
+    func test_forwardPayment_includesSessionIdAndRawTokenHeaders_whenSessionTokenHasExpired() {
         let expectation = expectation(description: "forwardPayment succeeds")
         var capturedRequest: URLRequest?
         let originalEnvironment = config.environment
         let originalTagId = Rokt.shared.roktImplementation.roktTagId
+        let originalHTTPClient = NetworkingHelper.shared.httpClient
 
         defer {
             config.environment = originalEnvironment
             Rokt.shared.roktImplementation.roktTagId = originalTagId
+            NetworkingHelper.shared.httpClient = originalHTTPClient
+            Mocker.removeAll()
             TxnSessionPersistence.clear(store: UserDefaultsTxnSessionStore())
         }
 
@@ -390,7 +395,7 @@ class TestNetworkingHelper: XCTestCase {
             roktTagId: "test-tag-id",
             sessionId: "session-123",
             sessionToken: TxnSessionToken(
-                token: "jwt",
+                token: Self.testCartJWT,
                 expiresAt: Int64(Date().addingTimeInterval(-60).timeIntervalSince1970 * 1000)
             )
         )
@@ -415,7 +420,11 @@ class TestNetworkingHelper: XCTestCase {
 
         waitForExpectations(timeout: 2.0)
 
-        XCTAssertNil(capturedRequest?.allHTTPHeaderFields?[Self.headerSessionIdKey])
+        XCTAssertEqual(capturedRequest?.value(forHTTPHeaderField: Self.headerSessionIdKey), "session-123")
+        XCTAssertEqual(
+            capturedRequest?.value(forHTTPHeaderField: Self.headerSessionTokenKey),
+            Self.testCartJWT
+        )
     }
 
     /// Regression: a legacy session id persisted days ago must never reach the wire. It has no
@@ -534,6 +543,208 @@ class TestNetworkingHelper: XCTestCase {
         )
 
         waitForExpectations(timeout: 2.0)
+    }
+
+    func test_forwardPayment_includesRawSessionTokenHeader_whenUsableJWTIsPersisted() {
+        let expectation = expectation(description: "forwardPayment includes rokt-session-token")
+        var capturedRequest: URLRequest?
+        let originalEnvironment = config.environment
+        let originalTagId = Rokt.shared.roktImplementation.roktTagId
+        let originalHTTPClient = NetworkingHelper.shared.httpClient
+
+        defer {
+            config.environment = originalEnvironment
+            Rokt.shared.roktImplementation.roktTagId = originalTagId
+            NetworkingHelper.shared.httpClient = originalHTTPClient
+            Mocker.removeAll()
+            TxnSessionPersistence.clear(store: UserDefaultsTxnSessionStore())
+        }
+
+        Rokt.setEnvironment(environment: .Stage)
+        Rokt.shared.roktImplementation.roktTagId = "test-tag-id"
+        TxnSessionPersistence.seed(
+            roktTagId: "test-tag-id",
+            sessionId: "session-123",
+            sessionToken: TxnSessionToken(
+                token: Self.testCartJWT,
+                expiresAt: Int64(Date().addingTimeInterval(1800).timeIntervalSince1970 * 1000)
+            )
+        )
+
+        let purchaseURL = URL(string: "https://apps.stage.rokt.com/rokt-mobile/v1/cart/purchase")!
+        var mock = Mock(url: purchaseURL, dataType: .json, statusCode: 200, data: [
+            .post: Data(#"{"success":true}"#.utf8)
+        ])
+        mock.onRequest = { request, _ in
+            capturedRequest = request
+        }
+        mock.register()
+        NetworkingHelper.shared.httpClient = makeMockHTTPClient()
+
+        RoktNetWorkAPI.forwardPayment(
+            request: makeForwardPaymentRequest(),
+            success: { response in
+                XCTAssertTrue(response.success)
+                expectation.fulfill()
+            },
+            failure: { _, _, _ in
+                XCTFail("Expected forwardPayment to succeed")
+            }
+        )
+
+        waitForExpectations(timeout: 2.0)
+
+        XCTAssertEqual(capturedRequest?.value(forHTTPHeaderField: Self.headerSessionIdKey), "session-123")
+        XCTAssertEqual(
+            capturedRequest?.value(forHTTPHeaderField: Self.headerSessionTokenKey),
+            Self.testCartJWT
+        )
+    }
+
+    func test_initializePurchase_includesRawSessionTokenHeader_whenUsableJWTIsPersisted() {
+        let expectation = expectation(description: "initializePurchase includes rokt-session-token")
+        var capturedRequest: URLRequest?
+        let originalEnvironment = config.environment
+        let originalTagId = Rokt.shared.roktImplementation.roktTagId
+        let originalHTTPClient = NetworkingHelper.shared.httpClient
+
+        defer {
+            config.environment = originalEnvironment
+            Rokt.shared.roktImplementation.roktTagId = originalTagId
+            NetworkingHelper.shared.httpClient = originalHTTPClient
+            Mocker.removeAll()
+            TxnSessionPersistence.clear(store: UserDefaultsTxnSessionStore())
+        }
+
+        Rokt.setEnvironment(environment: .Stage)
+        Rokt.shared.roktImplementation.roktTagId = "test-tag-id"
+        TxnSessionPersistence.seed(
+            roktTagId: "test-tag-id",
+            sessionId: "session-123",
+            sessionToken: TxnSessionToken(
+                token: Self.testCartJWT,
+                expiresAt: Int64(Date().addingTimeInterval(1800).timeIntervalSince1970 * 1000)
+            )
+        )
+
+        let initURL = URL(string: "https://apps.stage.rokt.com/rokt-mobile/v1/cart/initialize-purchase")!
+        let responseBody = Data("""
+        {
+          "success": true,
+          "totalUpsellPrice": 9.99,
+          "currency": "USD",
+          "upsellItems": [{
+            "cartItemId": "cart-id",
+            "catalogItemId": "catalog-id",
+            "quantity": 1,
+            "unitPrice": 9.99,
+            "totalPrice": 9.99,
+            "currency": "USD"
+          }],
+          "paymentDetails": {
+            "gateway": "stripe",
+            "merchantAccountId": "acct",
+            "clientSecret": "secret",
+            "shippingCost": 0,
+            "tax": 0,
+            "totalAmount": 9.99
+          }
+        }
+        """.utf8)
+        var mock = Mock(url: initURL, dataType: .json, statusCode: 200, data: [.post: responseBody])
+        mock.onRequest = { request, _ in
+            capturedRequest = request
+        }
+        mock.register()
+        NetworkingHelper.shared.httpClient = makeMockHTTPClient()
+
+        let item = UpsellItem(
+            cartItemId: "cart-id",
+            catalogItemId: "catalog-id",
+            quantity: 1,
+            unitPrice: 9.99,
+            totalPrice: 9.99,
+            currency: "USD"
+        )
+        let shippingAttributes = ShippingAttributes(
+            address1: "1 Main St",
+            city: "New York",
+            state: "NY",
+            postalCode: "10001",
+            country: "US"
+        )
+
+        RoktNetWorkAPI.initializePurchase(
+            upsellItems: [item],
+            shippingAttributes: shippingAttributes,
+            success: { response in
+                XCTAssertTrue(response.success)
+                expectation.fulfill()
+            },
+            failure: { _, _, _ in
+                XCTFail("Expected initializePurchase to succeed")
+            }
+        )
+
+        waitForExpectations(timeout: 2.0)
+
+        XCTAssertEqual(capturedRequest?.value(forHTTPHeaderField: Self.headerSessionIdKey), "session-123")
+        XCTAssertEqual(
+            capturedRequest?.value(forHTTPHeaderField: Self.headerSessionTokenKey),
+            Self.testCartJWT
+        )
+    }
+
+    func test_sendDiagnostics_omitsSessionTokenHeader_evenWhenUsableJWTIsPersisted() {
+        let expectation = expectation(description: "sendDiagnostics omits rokt-session-token")
+        var capturedRequest: URLRequest?
+        let originalEnvironment = config.environment
+        let originalTagId = Rokt.shared.roktImplementation.roktTagId
+        let originalHTTPClient = NetworkingHelper.shared.httpClient
+
+        defer {
+            config.environment = originalEnvironment
+            Rokt.shared.roktImplementation.roktTagId = originalTagId
+            NetworkingHelper.shared.httpClient = originalHTTPClient
+            Mocker.removeAll()
+            TxnSessionPersistence.clear(store: UserDefaultsTxnSessionStore())
+        }
+
+        Rokt.setEnvironment(environment: .Stage)
+        Rokt.shared.roktImplementation.roktTagId = "test-tag-id"
+        TxnSessionPersistence.seed(
+            roktTagId: "test-tag-id",
+            sessionId: "session-123",
+            sessionToken: TxnSessionToken(
+                token: Self.testCartJWT,
+                expiresAt: Int64(Date().addingTimeInterval(1800).timeIntervalSince1970 * 1000)
+            )
+        )
+
+        let diagURL = URL(string: "https://apps.stage.rokt.com/rokt-mobile/v1/diagnostics")!
+        var mock = Mock(url: diagURL, dataType: .json, statusCode: 200, data: [.post: Data("{}".utf8)])
+        mock.onRequest = { request, _ in
+            capturedRequest = request
+        }
+        mock.register()
+        NetworkingHelper.shared.httpClient = makeMockHTTPClient()
+
+        RoktNetWorkAPI.sendDiagnostics(
+            params: ["message": "test"],
+            success: { expectation.fulfill() },
+            failure: { _, _, _ in
+                XCTFail("Expected sendDiagnostics to succeed")
+            }
+        )
+
+        waitForExpectations(timeout: 2.0)
+
+        XCTAssertEqual(capturedRequest?.value(forHTTPHeaderField: Self.headerSessionIdKey), "session-123")
+        XCTAssertNil(capturedRequest?.value(forHTTPHeaderField: Self.headerSessionTokenKey))
+        let hasSessionTokenHeader = capturedRequest?.allHTTPHeaderFields?.keys.contains {
+            $0.caseInsensitiveCompare(Self.headerSessionTokenKey) == .orderedSame
+        } ?? false
+        XCTAssertFalse(hasSessionTokenHeader)
     }
 
 }

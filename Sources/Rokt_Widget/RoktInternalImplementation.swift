@@ -2252,19 +2252,25 @@ class RoktInternalImplementation {
         }
 
         let persistedSessionId: String? = {
-            let store = UserDefaultsTxnSessionStore()
-            guard TxnSessionPersistence.isBound(to: roktTagId, store: store) else {
+            guard TxnSessionPersistence.isBound(to: roktTagId, store: txnSessionStore) else {
                 return nil
             }
-            return TxnSessionPersistence.readRaw(store: store).sessionId
+            return TxnSessionPersistence.readRaw(store: txnSessionStore).sessionId
         }()
         let previousSessionId = persistedSessionId ?? sessionManager.getCurrentSessionIdWithoutExpiring()
-        let expiresAtMs = Self.resolvedPartnerExpiresAtMilliseconds(session.expiresAt?.int64Value)
+        let now = Date()
+        let expiresAtMs = Self.resolvedPartnerExpiresAtMilliseconds(
+            session.expiresAt?.int64Value,
+            token: session.sessionToken,
+            now: now
+        )
         let sessionToken = TxnSessionToken(token: session.sessionToken, expiresAt: expiresAtMs)
-        TxnSessionPersistence.seed(
+        TxnSessionManager.seedPersistedSession(
             roktTagId: roktTagId,
             sessionId: session.sessionId,
-            sessionToken: sessionToken
+            sessionToken: sessionToken,
+            store: txnSessionStore,
+            now: now
         )
         sessionManager.updateSessionId(newSessionId: session.sessionId)
         if previousSessionId != session.sessionId {
@@ -2280,7 +2286,7 @@ class RoktInternalImplementation {
             return nil
         }
 
-        let store = UserDefaultsTxnSessionStore()
+        let store = txnSessionStore
         guard TxnSessionPersistence.isBound(to: roktTagId, store: store) else {
             RoktLogger.shared.warning(
                 "Rokt.getSession returned nil: no session is present."
@@ -2314,17 +2320,24 @@ class RoktInternalImplementation {
             snapshot = TxnSessionPersistence.readRaw(store: store)
         }
 
-        // A present but unreadable or out-of-range expiry counts as expired, matching restore.
-        if TxnSessionPersistence.clearIfExpired(expiresAt: snapshot.expiresAt, store: store, clock: Date.init) {
+        // A present but unreadable or out-of-range expiry is corrupt and cleared; a valid
+        // expired session returns nil while leaving the persisted pair intact for cart requests.
+        guard let storedExpiresAt = snapshot.expiresAt else {
+            TxnSessionPersistence.clear(store: store)
+            RoktLogger.shared.warning(
+                "Rokt.getSession returned nil: persisted session expiry is invalid."
+            )
+            return nil
+        }
+        let effectiveExpiresAt = TxnSessionPersistence.jwtExpirationDate(token)
+            .map { min(storedExpiresAt, $0) } ?? storedExpiresAt
+        if TxnSessionPersistence.isExpired(expiresAt: effectiveExpiresAt, clock: Date.init) {
             RoktLogger.shared.warning(
                 "Rokt.getSession returned nil: session token is expired."
             )
             return nil
         }
-
-        guard let expiresAt = snapshot.expiresAt,
-              let expiresAtMs = TxnSessionPersistence.epochMilliseconds(expiresAt)
-        else {
+        guard let expiresAtMs = TxnSessionPersistence.epochMilliseconds(effectiveExpiresAt) else {
             TxnSessionPersistence.clear(store: store)
             RoktLogger.shared.warning(
                 "Rokt.getSession returned nil: persisted session expiry is invalid."
@@ -2351,17 +2364,33 @@ class RoktInternalImplementation {
         )
     }
 
-    /// Uses a future partner-supplied expiry when present; otherwise (or when already past)
+    /// Session id and stored JWT for cart headers, or nil when no session is bound.
+    func currentValidCartSession(tagId: String? = nil) -> TxnCartSessionHeaders? {
+        guard let effectiveTagId = tagId ?? roktTagId else { return nil }
+        return TxnSessionManager.currentValidCartSession(
+            roktTagId: effectiveTagId,
+            store: txnSessionStore
+        )
+    }
+
+    /// Uses a future partner-supplied expiry when present; when expiry is omitted, uses the
+    /// JWT's own `exp` claim if present and in the future; otherwise (or when already past)
     /// falls back to now + ``partnerSessionTokenDefaultTTL``. An expiry further out than
     /// `TxnSessionPersistence.maxTokenTTL` is capped when the session is seeded.
     private static func resolvedPartnerExpiresAtMilliseconds(
         _ expiresAtMilliseconds: Int64?,
+        token: String,
         now: Date = Date()
     ) -> Int64 {
         let defaultMs = Int64(
             now.addingTimeInterval(partnerSessionTokenDefaultTTL).timeIntervalSince1970 * 1000
         )
         guard let expiresAtMilliseconds else {
+            if let jwtExp = TxnSessionPersistence.jwtExpirationDate(token),
+               !TxnSessionPersistence.isExpired(expiresAt: jwtExp, clock: { now }),
+               let jwtExpMs = TxnSessionPersistence.epochMilliseconds(jwtExp) {
+                return jwtExpMs
+            }
             return defaultMs
         }
         let expiresAt = Date(timeIntervalSince1970: TimeInterval(expiresAtMilliseconds)/1000)

@@ -285,9 +285,11 @@ internal import RoktUXHelper
     ///
     /// - Note: The SDK must be initialized. Empty `sessionId` or `sessionToken` values are ignored.
     /// - Note: ``RoktSession/expiresAt`` is optional (aligned with Web `sessionId` + `sessionToken`).
-    ///   When omitted or already past, a short-lived default TTL is applied for local persistence;
-    ///   an expiry more than a year out is capped locally, so ``getSession()`` may return an earlier
-    ///   value than was supplied.
+    ///   When omitted, a future JWT `exp` claim is used when present; otherwise (or when already past)
+    ///   a short-lived default TTL is applied for local persistence. An expiry more than a year out is
+    ///   capped locally, so ``getSession()`` may return an earlier value than was supplied.
+    /// - Note: For the same `sessionId`, a cached JWT is retained unless the supplied JWT carries a
+    ///   strictly later `exp` claim.
     ///
     /// - Parameter session: The session id and JWT session token to apply (optional expiry).
     public static func setSession(_ session: RoktSession) {

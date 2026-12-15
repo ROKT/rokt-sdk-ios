@@ -360,29 +360,6 @@ final class TestTxnSessionManager: XCTestCase {
         XCTAssertTrue(TxnSessionPersistence.isBound(to: "tag-1", store: store))
     }
 
-    func test_persistence_clearIfExpired_clearsStore() {
-        let store = InMemoryStore()
-        TxnSessionPersistence.seed(
-            roktTagId: "tag-1",
-            sessionId: "sid",
-            sessionToken: token("jwt", expiresInSeconds: 60),
-            store: store
-        )
-        store.setString("4", forKey: TxnSessionStoreKeys.epoch)
-        now = now.addingTimeInterval(61)
-
-        let snapshot = TxnSessionPersistence.readRaw(store: store)
-        let cleared = TxnSessionPersistence.clearIfExpired(
-            expiresAt: snapshot.expiresAt,
-            store: store,
-            clock: { self.now }
-        )
-
-        XCTAssertTrue(cleared)
-        XCTAssertNil(store.string(forKey: TxnSessionStoreKeys.token))
-        XCTAssertEqual(store.string(forKey: TxnSessionStoreKeys.epoch), "4")
-    }
-
     // MARK: - Epoch fence (a reset must survive an in-flight response)
 
     /// A response landing after a reset must not re-persist the departed customer's session.
@@ -549,5 +526,416 @@ final class TestTxnSessionManager: XCTestCase {
         let header = await restored.authorizationHeader
         XCTAssertEqual(sessionId, "sid-a", "Tag-mismatch housekeeping must not fence a healthy in-flight writer")
         XCTAssertEqual(header, "Bearer jwt-a2")
+    }
+
+    // MARK: - Cart JWT retention
+
+    private static let testJWTHeader = "eyJhbGciOiJFUzI1NiJ9"
+
+    private func jwt(
+        _ sig: String,
+        expOffsetSeconds: TimeInterval? = nil,
+        subject: String? = nil
+    ) -> String {
+        guard expOffsetSeconds != nil || subject != nil else {
+            return "\(Self.testJWTHeader).e30.\(sig)"
+        }
+        var claims: [String: Any] = [:]
+        if let expOffsetSeconds {
+            claims["exp"] = Int(now.addingTimeInterval(expOffsetSeconds).timeIntervalSince1970)
+        }
+        if let subject {
+            claims["sub"] = subject
+        }
+        let payloadData = (try? JSONSerialization.data(withJSONObject: claims)) ?? Data("{}".utf8)
+        let payload = payloadData.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "\(Self.testJWTHeader).\(payload).\(sig)"
+    }
+
+    func test_cartToken_retainsUsableJWT_whenSameSessionReceivesPlaceholder_andExtendsSessionExpiry() async {
+        let store = InMemoryStore()
+        let mgr = persistentManager(tagId: "tag-1", store: store)
+        let jwt1 = jwt("sig1", expOffsetSeconds: 1800)
+        await mgr.update(sessionId: "sid-1", sessionToken: token(jwt1, expiresInSeconds: 1800))
+        await mgr.update(sessionId: "sid-1", sessionToken: token("session-sid-1", expiresInSeconds: 2400))
+
+        let authHeader = await mgr.authorizationHeader
+        let cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-1")
+        XCTAssertEqual(cartHeaders?.sessionToken, jwt1)
+        XCTAssertEqual(authHeader, "Bearer \(jwt1)")
+
+        // Session expiry advanced to the incoming response's 2400s even though the cached JWT was kept,
+        // while authorizationHeader stops sending the JWT once its own exp (1800s) has passed.
+        now = now.addingTimeInterval(2000)
+        let expiredAuthHeader = await mgr.authorizationHeader
+        XCTAssertNil(expiredAuthHeader)
+        XCTAssertEqual(
+            TxnSessionManager.currentValidSessionId(roktTagId: "tag-1", store: store, clock: { self.now }),
+            "sid-1"
+        )
+        XCTAssertEqual(
+            TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)?.sessionToken,
+            jwt1
+        )
+    }
+
+    func test_cartToken_replacesUsableJWT_onlyWhenSameSessionJwtExpIsStrictlyLater() async {
+        let store = InMemoryStore()
+        let mgr = persistentManager(tagId: "tag-1", store: store)
+        let jwt1 = jwt("sig1", expOffsetSeconds: 1800)
+        let jwtTie = jwt("sigTie", expOffsetSeconds: 1800)
+        let jwtEarlier = jwt("sigEarlier", expOffsetSeconds: 1200)
+        let jwtLater = jwt("sigLater", expOffsetSeconds: 3600)
+
+        await mgr.update(sessionId: "sid-1", sessionToken: token(jwt1, expiresInSeconds: 1800))
+
+        // Equal JWT exp (tie) keeps cached JWT.
+        await mgr.update(sessionToken: token(jwtTie, expiresInSeconds: 1800))
+        XCTAssertEqual(
+            TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)?.sessionToken,
+            jwt1
+        )
+
+        // Earlier JWT exp keeps cached JWT.
+        await mgr.update(sessionToken: token(jwtEarlier, expiresInSeconds: 1200))
+        XCTAssertEqual(
+            TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)?.sessionToken,
+            jwt1
+        )
+
+        // Strictly later JWT exp replaces cached JWT.
+        await mgr.update(sessionToken: token(jwtLater, expiresInSeconds: 3600))
+        let authHeader = await mgr.authorizationHeader
+        XCTAssertEqual(
+            TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)?.sessionToken,
+            jwtLater
+        )
+        XCTAssertEqual(authHeader, "Bearer \(jwtLater)")
+    }
+
+    func test_cartToken_distinguishesJWTByForm_andDoesNotGateOnLocalExpiry() async {
+        let store = InMemoryStore()
+        let mgr = persistentManager(tagId: "tag-1", store: store)
+
+        // Three non-empty base64url segments pass; placeholders and malformed strings fail.
+        XCTAssertTrue(TxnSessionPersistence.isUsableJWT("header.payload.sig1"))
+        XCTAssertFalse(TxnSessionPersistence.isUsableJWT("session-sid-1"))
+        XCTAssertFalse(TxnSessionPersistence.isUsableJWT("only.two"))
+        XCTAssertFalse(TxnSessionPersistence.isUsableJWT("a..c"))
+        XCTAssertFalse(TxnSessionPersistence.isUsableJWT("a.b.c.d"))
+        XCTAssertFalse(TxnSessionPersistence.isUsableJWT("a.b.c!"))
+
+        await mgr.update(sessionId: "sid-1", sessionToken: token("session-sid-1", expiresInSeconds: 1800))
+        var cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-1")
+        XCTAssertNil(cartHeaders?.sessionToken)
+
+        let jwt1 = jwt("sig1", expOffsetSeconds: 60)
+        await mgr.update(sessionToken: token(jwt1, expiresInSeconds: 60))
+        cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionToken, jwt1)
+
+        // Past local expiry, cart headers still include both session id and JWT.
+        now = now.addingTimeInterval(61)
+        cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-1")
+        XCTAssertEqual(cartHeaders?.sessionToken, jwt1)
+
+        // A newer JWT with a strictly later exp replaces the expired JWT.
+        let jwt2 = jwt("sig2", expOffsetSeconds: 1800)
+        await mgr.update(sessionToken: token(jwt2, expiresInSeconds: 1800))
+        cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionToken, jwt2)
+    }
+
+    func test_cartToken_keepsCachedJWT_whenSameSessionHandoffHasNoExpClaim() async {
+        let store = InMemoryStore()
+        let mgr = persistentManager(tagId: "tag-1", store: store)
+        let jwt1 = jwt("sig1", expOffsetSeconds: 1800)
+        await mgr.update(sessionId: "sid-1", sessionToken: token(jwt1, expiresInSeconds: 1800))
+
+        TxnSessionManager.seedPersistedSession(
+            roktTagId: "tag-1",
+            sessionId: "sid-1",
+            sessionToken: token(jwt("sigNoExp"), expiresInSeconds: 3600),
+            store: store,
+            now: now
+        )
+
+        let cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-1")
+        XCTAssertEqual(cartHeaders?.sessionToken, jwt1)
+        let restored = persistentManager(tagId: "tag-1", store: store)
+        let authHeader = await restored.authorizationHeader
+        XCTAssertEqual(authHeader, "Bearer \(jwt1)")
+    }
+
+    func test_cartToken_clearsWhenSessionIdChanges_andPersistsAcrossRestart() async {
+        let store = InMemoryStore()
+        let mgr = persistentManager(tagId: "tag-1", store: store)
+        let jwt1 = jwt("sig1", expOffsetSeconds: 1800)
+        await mgr.update(sessionId: "sid-1", sessionToken: token(jwt1, expiresInSeconds: 1800))
+
+        // Survives restart for the same session.
+        let restarted = persistentManager(tagId: "tag-1", store: store)
+        let restartedAuth = await restarted.authorizationHeader
+        XCTAssertEqual(restartedAuth, "Bearer \(jwt1)")
+        XCTAssertEqual(
+            TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)?.sessionToken,
+            jwt1
+        )
+
+        // New session with placeholder must never carry over sid-1's JWT.
+        await restarted.update(sessionId: "sid-2", sessionToken: token("session-sid-2", expiresInSeconds: 1800))
+        let cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-2")
+        XCTAssertNil(cartHeaders?.sessionToken)
+    }
+
+    func test_cartToken_concurrentManagersKeepStrictlyLaterPersistedJWT() async {
+        let store = InMemoryStore()
+        let offersManager = persistentManager(tagId: "tag-1", store: store)
+        let jwt1 = jwt("sig1", expOffsetSeconds: 1800)
+        let jwtLater = jwt("sigLater", expOffsetSeconds: 3600)
+        let jwtEarlier = jwt("sigEarlier", expOffsetSeconds: 2400)
+
+        await offersManager.update(sessionId: "sid-1", sessionToken: token(jwt1, expiresInSeconds: 1800))
+        let eventsManager = persistentManager(tagId: "tag-1", store: store)
+        await eventsManager.update(sessionToken: token(jwtLater, expiresInSeconds: 3600))
+        // Stale offers response finishes after events with an earlier exp.
+        await offersManager.update(sessionId: "sid-1", sessionToken: token(jwtEarlier, expiresInSeconds: 2400))
+
+        let cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-1")
+        XCTAssertEqual(cartHeaders?.sessionToken, jwtLater)
+    }
+
+    func test_cartToken_staleEventsRefreshForPriorSession_doesNotOverwriteLiveSessionCartJWT() async {
+        let store = InMemoryStore()
+        let sessionAEvents = persistentManager(tagId: "tag-1", store: store)
+        await sessionAEvents.update(
+            sessionId: "sid-a",
+            sessionToken: token(jwt("sigA", expOffsetSeconds: 1800), expiresInSeconds: 1800)
+        )
+
+        let sessionBOffers = persistentManager(tagId: "tag-1", store: store)
+        let jwtB = jwt("sigB", expOffsetSeconds: 1800)
+        await sessionBOffers.update(sessionId: "sid-b", sessionToken: token(jwtB, expiresInSeconds: 1800))
+
+        // Late events refresh for session A arrives after offers moved store to session B.
+        await sessionAEvents.update(
+            sessionToken: token(jwt("sigA22", expOffsetSeconds: 3600), expiresInSeconds: 3600)
+        )
+
+        let cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-b")
+        XCTAssertEqual(cartHeaders?.sessionToken, jwtB)
+    }
+
+    func test_cartToken_handoffToNewSession_fencesInFlightOffersResponse() async {
+        let store = InMemoryStore()
+        let inFlightOffers = persistentManager(tagId: "tag-1", store: store)
+        await inFlightOffers.update(
+            sessionId: "sid-a",
+            sessionToken: token(jwt("sigA", expOffsetSeconds: 1800), expiresInSeconds: 1800)
+        )
+
+        let jwtB = jwt("sigB", expOffsetSeconds: 1800)
+        TxnSessionManager.seedPersistedSession(
+            roktTagId: "tag-1",
+            sessionId: "sid-b",
+            sessionToken: token(jwtB, expiresInSeconds: 1800),
+            store: store,
+            now: now
+        )
+
+        // In-flight offers response for sid-a arrives after handoff switched to sid-b.
+        await inFlightOffers.update(
+            sessionId: "sid-a",
+            sessionToken: token(jwt("sigA22", expOffsetSeconds: 3600), expiresInSeconds: 3600)
+        )
+
+        let cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-b")
+        XCTAssertEqual(cartHeaders?.sessionToken, jwtB)
+    }
+
+    func test_cartToken_handoffIntoEmptyStore_fencesInFlightFirstOffersRequest() async {
+        let store = InMemoryStore()
+        let firstOffers = persistentManager(tagId: "tag-1", store: store)
+
+        let jwtHandoff = jwt("sigHandoff", expOffsetSeconds: 1800)
+        TxnSessionManager.seedPersistedSession(
+            roktTagId: "tag-1",
+            sessionId: "sid-handoff",
+            sessionToken: token(jwtHandoff, expiresInSeconds: 1800),
+            store: store,
+            now: now
+        )
+
+        await firstOffers.update(
+            sessionId: "sid-offers",
+            sessionToken: token(jwt("sigOffer", expOffsetSeconds: 3600), expiresInSeconds: 3600)
+        )
+
+        let cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-handoff")
+        XCTAssertEqual(cartHeaders?.sessionToken, jwtHandoff)
+    }
+
+    func test_cartToken_eventsRefreshWithMismatchedSubject_preservesExistingSessionPair() async {
+        let store = InMemoryStore()
+        let mgr = persistentManager(tagId: "tag-1", store: store)
+        let jwt1 = jwt("sig1", expOffsetSeconds: 1800, subject: "sid-1")
+        await mgr.update(sessionId: "sid-1", sessionToken: token(jwt1, expiresInSeconds: 1800))
+
+        // A placeholder response extends local session expiry beyond jwt1's own exp.
+        await mgr.update(sessionId: "sid-1", sessionToken: token("session-sid-1", expiresInSeconds: 2400))
+
+        // Once jwt1's exp passes, events omits Authorization so the server can mint another session.
+        now = now.addingTimeInterval(2000)
+        let omittedAuth = await mgr.authorizationHeader
+        XCTAssertNil(omittedAuth)
+
+        let mintedOtherSessionJWT = jwt("sigOther", expOffsetSeconds: 3600, subject: "sid-2")
+        await mgr.update(sessionToken: token(mintedOtherSessionJWT, expiresInSeconds: 3600))
+
+        let preserved = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(preserved?.sessionId, "sid-1")
+        XCTAssertEqual(preserved?.sessionToken, jwt1)
+
+        // A later-expiry JWT whose subject matches sid-1 still replaces the cached token.
+        let matchingRefreshJWT = jwt("sigMatch", expOffsetSeconds: 3600, subject: "sid-1")
+        await mgr.update(sessionToken: token(matchingRefreshJWT, expiresInSeconds: 3600))
+
+        let refreshed = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(refreshed?.sessionId, "sid-1")
+        XCTAssertEqual(refreshed?.sessionToken, matchingRefreshJWT)
+    }
+
+    func test_cartToken_expiredRestore_dropsInMemoryState_butPreservesPersistedCartSession() async {
+        let store = InMemoryStore()
+        let initial = persistentManager(tagId: "tag-1", store: store)
+        let jwt1 = jwt("sig1", expOffsetSeconds: 60, subject: "sid-1")
+        await initial.update(sessionId: "sid-1", sessionToken: token(jwt1, expiresInSeconds: 60))
+
+        now = now.addingTimeInterval(120)
+
+        let restored = persistentManager(tagId: "tag-1", store: store)
+        let restoredSessionId = await restored.currentSessionId
+        let restoredAuth = await restored.authorizationHeader
+        XCTAssertNil(restoredSessionId)
+        XCTAssertNil(restoredAuth)
+
+        let cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-1")
+        XCTAssertEqual(cartHeaders?.sessionToken, jwt1)
+    }
+
+    func test_cartToken_expiredRestore_eventsRefreshWithSubject_persistsNewSessionPair() async {
+        let store = InMemoryStore()
+        let initial = persistentManager(tagId: "tag-1", store: store)
+        let jwt1 = jwt("sig1", expOffsetSeconds: 60, subject: "sid-1")
+        await initial.update(sessionId: "sid-1", sessionToken: token(jwt1, expiresInSeconds: 60))
+
+        now = now.addingTimeInterval(120)
+
+        let firstBatch = persistentManager(tagId: "tag-1", store: store)
+        let firstBatchSessionIdBefore = await firstBatch.currentSessionId
+        XCTAssertNil(firstBatchSessionIdBefore)
+
+        let jwt2 = jwt("sig2", expOffsetSeconds: 1800, subject: "sid-2")
+        await firstBatch.update(sessionToken: token(jwt2, expiresInSeconds: 1800))
+
+        let firstBatchSessionId = await firstBatch.currentSessionId
+        let firstBatchAuth = await firstBatch.authorizationHeader
+        XCTAssertEqual(firstBatchSessionId, "sid-2")
+        XCTAssertEqual(firstBatchAuth, "Bearer \(jwt2)")
+
+        // Next events batch restores the newly minted session instead of starting another one.
+        let secondBatch = persistentManager(tagId: "tag-1", store: store)
+        let secondBatchSessionId = await secondBatch.currentSessionId
+        let secondBatchAuth = await secondBatch.authorizationHeader
+        XCTAssertEqual(secondBatchSessionId, "sid-2")
+        XCTAssertEqual(secondBatchAuth, "Bearer \(jwt2)")
+
+        let cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-2")
+        XCTAssertEqual(cartHeaders?.sessionToken, jwt2)
+    }
+
+    func test_cartToken_expiredRestore_eventsRefreshWithoutSubject_preservesExpiredCartPair() async {
+        let store = InMemoryStore()
+        let initial = persistentManager(tagId: "tag-1", store: store)
+        let jwt1 = jwt("sig1", expOffsetSeconds: 60, subject: "sid-1")
+        await initial.update(sessionId: "sid-1", sessionToken: token(jwt1, expiresInSeconds: 60))
+
+        now = now.addingTimeInterval(120)
+
+        let batch = persistentManager(tagId: "tag-1", store: store)
+        await batch.update(sessionToken: token("session-unknown", expiresInSeconds: 1800))
+
+        let cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-1")
+        XCTAssertEqual(cartHeaders?.sessionToken, jwt1)
+        XCTAssertNil(
+            TxnSessionManager.currentValidSessionId(roktTagId: "tag-1", store: store, clock: { self.now })
+        )
+    }
+
+    func test_cartToken_expiredRestore_eventsRefreshDoesNotOverwriteConcurrentLiveSession() async {
+        let store = InMemoryStore()
+        let initial = persistentManager(tagId: "tag-1", store: store)
+        let jwt1 = jwt("sig1", expOffsetSeconds: 60, subject: "sid-1")
+        await initial.update(sessionId: "sid-1", sessionToken: token(jwt1, expiresInSeconds: 60))
+
+        now = now.addingTimeInterval(120)
+
+        let inFlightEvents = persistentManager(tagId: "tag-1", store: store)
+        let offersManager = persistentManager(tagId: "tag-1", store: store)
+        let jwtLive = jwt("sigLive", expOffsetSeconds: 1800, subject: "sid-live")
+        await offersManager.update(sessionId: "sid-live", sessionToken: token(jwtLive, expiresInSeconds: 1800))
+
+        let jwtEvents = jwt("sigEvents", expOffsetSeconds: 3600, subject: "sid-events")
+        await inFlightEvents.update(sessionToken: token(jwtEvents, expiresInSeconds: 3600))
+
+        let cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-live")
+        XCTAssertEqual(cartHeaders?.sessionToken, jwtLive)
+    }
+
+    func test_cartToken_expiredRestore_eventsRefreshAdvancesConcurrentMatchingLiveSession() async {
+        let store = InMemoryStore()
+        let initial = persistentManager(tagId: "tag-1", store: store)
+        let jwt1 = jwt("sig1", expOffsetSeconds: 60, subject: "sid-1")
+        await initial.update(sessionId: "sid-1", sessionToken: token(jwt1, expiresInSeconds: 60))
+
+        now = now.addingTimeInterval(120)
+
+        let inFlightEvents = persistentManager(tagId: "tag-1", store: store)
+        let offersManager = persistentManager(tagId: "tag-1", store: store)
+        let jwtLive = jwt("sigLive", expOffsetSeconds: 1800, subject: "sid-live")
+        await offersManager.update(sessionId: "sid-live", sessionToken: token(jwtLive, expiresInSeconds: 1800))
+
+        let jwtEvents = jwt("sigEvents", expOffsetSeconds: 3600, subject: "sid-live")
+        await inFlightEvents.update(sessionToken: token(jwtEvents, expiresInSeconds: 3600))
+
+        let inFlightSessionId = await inFlightEvents.currentSessionId
+        let inFlightAuth = await inFlightEvents.authorizationHeader
+        XCTAssertEqual(inFlightSessionId, "sid-live")
+        XCTAssertEqual(inFlightAuth, "Bearer \(jwtEvents)")
+
+        let cartHeaders = TxnSessionManager.currentValidCartSession(roktTagId: "tag-1", store: store)
+        XCTAssertEqual(cartHeaders?.sessionId, "sid-live")
+        XCTAssertEqual(cartHeaders?.sessionToken, jwtEvents)
+
+        let nextBatch = persistentManager(tagId: "tag-1", store: store)
+        let nextBatchAuth = await nextBatch.authorizationHeader
+        XCTAssertEqual(nextBatchAuth, "Bearer \(jwtEvents)")
     }
 }

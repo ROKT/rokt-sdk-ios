@@ -23,6 +23,7 @@ internal class RoktNetWorkAPI {
     // MARK: - Header keys
 
     private static let headerSessionIdKey = "rokt-session-id"
+    private static let headerSessionTokenKey = "rokt-session-token"
     private static let headerIntegrationTypeKey = "rokt-integration-type"
 
     // MARK: - Other constants
@@ -177,6 +178,23 @@ internal class RoktNetWorkAPI {
         return headers
     }
 
+    /// Generates HTTP headers for cart API requests, adding the stored session id and raw
+    /// session JWT (when a JWT is stored) without a local expiry gate.
+    private class func getCartHeaders(tagId: String) -> [String: String] {
+        var headers: [String: String] = [headerTagIdKey: tagId]
+
+        if let cartSession = Rokt.shared.roktImplementation.currentValidCartSession(tagId: tagId) {
+            headers[headerSessionIdKey] = cartSession.sessionId
+            if let sessionToken = cartSession.sessionToken {
+                headers[headerSessionTokenKey] = sessionToken
+            }
+        }
+
+        headers[headerSdkFrameworkType] = Rokt.shared.roktImplementation.frameworkType.toString
+
+        return headers
+    }
+
     private class func getTimingsRequestHeaders(tagId: String,
                                                 pageInstanceGuid: String?,
                                                 pageId: String?,
@@ -305,7 +323,7 @@ internal class RoktNetWorkAPI {
             paymentMethodType: paymentMethodType,
             paymentProvider: paymentProvider)
 
-        let headers = getDefaultHeaders(tagId: tagId)
+        let headers = getCartHeaders(tagId: tagId)
 
         NetworkingHelper.performPost(
             url: initializePurchaseResourceURL,
@@ -359,7 +377,7 @@ internal class RoktNetWorkAPI {
             return
         }
 
-        let headers = getDefaultHeaders(tagId: tagId)
+        let headers = getCartHeaders(tagId: tagId)
 
         NetworkingHelper.performPost(
             url: purchaseResourceURL,

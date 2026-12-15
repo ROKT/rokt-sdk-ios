@@ -14,9 +14,10 @@ import Foundation
 
     /// Unix epoch milliseconds when ``sessionToken`` expires (matches server `expires_at` when known).
     ///
-    /// Optional for partner handoff. When omitted (or already past) on ``Rokt/setSession(_:)``,
-    /// the SDK applies a short-lived default TTL for local persistence; an expiry more than a year
-    /// out is capped locally.
+    /// Optional for partner handoff. When omitted on ``Rokt/setSession(_:)``, a future JWT `exp`
+    /// claim takes precedence over the short-lived default TTL; when already past or absent, the
+    /// SDK applies the default TTL for local persistence. An expiry more than a year out is capped
+    /// locally.
     @objc public let expiresAt: NSNumber?
 
     /// Creates a session handoff value.

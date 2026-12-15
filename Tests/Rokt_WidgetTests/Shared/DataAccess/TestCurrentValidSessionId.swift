@@ -119,4 +119,135 @@ final class TestCurrentValidSessionId: XCTestCase {
 
         XCTAssertNil(implementation.currentValidSessionId())
     }
+
+    func test_currentValidCartSession_returnsUsableJWT_andOmitsNonJWT() {
+        let validJWT = "eyJhbGciOiJFUzI1NiJ9.e30.sig1"
+        TxnSessionPersistence.seed(
+            roktTagId: "tag-1",
+            sessionId: "session-a",
+            sessionToken: TxnSessionToken(
+                token: validJWT,
+                expiresAt: Int64(Date().addingTimeInterval(1800).timeIntervalSince1970 * 1000)
+            ),
+            store: store
+        )
+
+        let cartSession = implementation.currentValidCartSession()
+        XCTAssertEqual(cartSession?.sessionId, "session-a")
+        XCTAssertEqual(cartSession?.sessionToken, validJWT)
+
+        // A non-JWT placeholder for a new session omits the token while keeping session id.
+        TxnSessionPersistence.seed(
+            roktTagId: "tag-1",
+            sessionId: "session-b",
+            sessionToken: TxnSessionToken(
+                token: "session-session-b",
+                expiresAt: Int64(Date().addingTimeInterval(1800).timeIntervalSince1970 * 1000)
+            ),
+            store: store
+        )
+
+        let placeholderSession = implementation.currentValidCartSession()
+        XCTAssertEqual(placeholderSession?.sessionId, "session-b")
+        XCTAssertNil(placeholderSession?.sessionToken)
+    }
+
+    func test_currentValidCartSession_returnsSessionIdAndJWT_evenWhenExpired() {
+        // Payload {"exp":1} encoded as base64url is eyJleHAiOjF9.
+        let expiredJWT = "eyJhbGciOiJFUzI1NiJ9.eyJleHAiOjF9.sigPast"
+        TxnSessionPersistence.seed(
+            roktTagId: "tag-1",
+            sessionId: "session-a",
+            sessionToken: TxnSessionToken(
+                token: expiredJWT,
+                expiresAt: Int64(Date().addingTimeInterval(-600).timeIntervalSince1970 * 1000)
+            ),
+            store: store
+        )
+
+        XCTAssertNil(implementation.currentValidSessionId())
+        let cartSession = implementation.currentValidCartSession()
+        XCTAssertEqual(cartSession?.sessionId, "session-a")
+        XCTAssertEqual(cartSession?.sessionToken, expiredJWT)
+    }
+
+    func test_currentValidCartSession_retainsCachedJWT_whenSetSessionOmitsExpiry() {
+        let jwt1 = "eyJhbGciOiJFUzI1NiJ9.e30.sig1"
+        let jwt2 = "eyJhbGciOiJFUzI1NiJ9.e30.sig2"
+        let futureMs = Int64(Date().addingTimeInterval(1800).timeIntervalSince1970 * 1000)
+        TxnSessionPersistence.seed(
+            roktTagId: "tag-1",
+            sessionId: "session-a",
+            sessionToken: TxnSessionToken(token: jwt1, expiresAt: futureMs),
+            store: store
+        )
+
+        implementation.setSession(RoktSession(sessionId: "session-a", sessionToken: jwt2))
+
+        let cartSession = implementation.currentValidCartSession()
+        XCTAssertEqual(cartSession?.sessionId, "session-a")
+        XCTAssertEqual(cartSession?.sessionToken, jwt1)
+    }
+
+    func test_setSession_keepsDefaultTTLAndCartHeaders_whenOmittedExpiryAndJWTExpIsPast() {
+        // Payload {"exp":1} encoded as base64url is eyJleHAiOjF9.
+        let expiredJWT = "eyJhbGciOiJFUzI1NiJ9.eyJleHAiOjF9.sigPast"
+        implementation.setSession(
+            RoktSession(sessionId: "session-a", sessionToken: expiredJWT)
+        )
+
+        XCTAssertEqual(implementation.currentValidSessionId(), "session-a")
+        let cartSession = implementation.currentValidCartSession()
+        XCTAssertEqual(cartSession?.sessionId, "session-a")
+        XCTAssertEqual(cartSession?.sessionToken, expiredJWT)
+    }
+
+    private func makeTestJWT(expSeconds: Int64, sig: String) -> String {
+        let header = Data("{\"alg\":\"ES256\"}".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let payload = Data("{\"exp\":\(expSeconds)}".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "\(header).\(payload).\(sig)"
+    }
+
+    func test_setSession_omittedExpiresAt_usesFutureJWTExpClaim() {
+        let expectedExpSeconds = Int64(Date().addingTimeInterval(7200).timeIntervalSince1970)
+        let futureJWT = makeTestJWT(expSeconds: expectedExpSeconds, sig: "sigFuture")
+
+        implementation.setSession(
+            RoktSession(sessionId: "session-a", sessionToken: futureJWT, expiresAt: nil)
+        )
+
+        let expectedExpMs = expectedExpSeconds * 1000
+        XCTAssertEqual(store.string(forKey: TxnSessionStoreKeys.expiresAt), String(expectedExpMs))
+        XCTAssertEqual(implementation.getSession()?.expiresAt?.int64Value, expectedExpMs)
+    }
+
+    func test_expiredSession_restoreAndGetSession_preserveCartHeaders() async {
+        let expiredJWT = makeTestJWT(expSeconds: 1, sig: "sigExpired")
+        TxnSessionPersistence.seed(
+            roktTagId: "tag-1",
+            sessionId: "session-a",
+            sessionToken: TxnSessionToken(
+                token: expiredJWT,
+                expiresAt: Int64(Date().addingTimeInterval(-600).timeIntervalSince1970 * 1000)
+            ),
+            store: store
+        )
+
+        let restoredManager = TxnSessionManager(roktTagId: "tag-1", store: store)
+        let restoredSessionId = await restoredManager.currentSessionId
+        let restoredAuthHeader = await restoredManager.authorizationHeader
+        XCTAssertNil(restoredSessionId)
+        XCTAssertNil(restoredAuthHeader)
+        XCTAssertNil(implementation.getSession())
+
+        let cartSession = implementation.currentValidCartSession()
+        XCTAssertEqual(cartSession?.sessionId, "session-a")
+        XCTAssertEqual(cartSession?.sessionToken, expiredJWT)
+    }
 }
