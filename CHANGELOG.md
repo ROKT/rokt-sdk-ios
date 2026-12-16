@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ## [Unreleased]
 
+## [5.7.0] - 2026-12-15
+
+### Core
+
+#### Added
+
+- Support deferred attribute preparation in RoktLayout
+- Retain and send cart session token
+- Report UX helper and mParticle wrapper versions on every request
+
+### Kits
+
+#### Rokt-payment-extension-ios
+
+##### Changed
+
+- Remove agent instruction files
+
 ## [5.6.3] - 2026-12-11
 
 ### Core
@@ -828,7 +846,8 @@ For a complete migration walkthrough with before/after code examples, see the [v
 - Fix threading crash in BaseDependencyInjection sharedItems
 - Open linked URLs from bottomsheet in full-screen height
 
-[unreleased]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.3...HEAD
+[unreleased]: https://github.com/ROKT/rokt-sdk-ios/compare/5.7.0...HEAD
+[5.7.0]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.3...5.7.0
 [5.6.3]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.1...5.6.3
 [5.6.2]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.1...5.6.2
 [5.6.1]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.0...5.6.1
