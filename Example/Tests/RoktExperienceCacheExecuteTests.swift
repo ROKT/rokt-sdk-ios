@@ -505,35 +505,66 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                         )?.generation == properties.generation
                     }
 
+                    func isOverlayPresentedAndSettled() -> Bool {
+                        guard let presented = testVC.presentedViewController,
+                              !presented.isBeingPresented,
+                              !presented.isBeingDismissed,
+                              testVC.transitionCoordinator == nil,
+                              presented.transitionCoordinator == nil else {
+                            return false
+                        }
+                        return true
+                    }
+
+                    var firstDismissalStarted = false
+                    var firstDismissed = false
                     self.executeRokt(attributes: ["confirmation": "first"], config: cacheConfig)
                     expect { () -> Bool in
                         guard hasRecordedAndCachedFirstResponse() else { return false }
+                        if !firstDismissalStarted {
+                            guard isOverlayPresentedAndSettled() else { return false }
+                            firstDismissalStarted = true
+                            testVC.dismiss(animated: false) {
+                                firstDismissed = true
+                            }
+                        }
+                        guard firstDismissed,
+                              testVC.presentedViewController == nil,
+                              testVC.transitionCoordinator == nil else {
+                            return false
+                        }
                         EventQueue.flush()
                         return EventDeliveryFence.shared.isIdle
                     }
                     .toEventually(beTrue(), timeout: kPipelineWaitTimeout,
-                                  description: "first layout impression, cached response, and settled delivery")
+                                  description: "first layout impression, cached response, dismissal, and settled delivery")
                     expect(offersRequestCount).to(equal(1), description: "single offers fetch on first execute")
                     expectRecordedExactly([impression], in: events.filter { $0 == impression })
                     guard offersRequestCount == 1,
+                          firstDismissed,
+                          testVC.presentedViewController == nil,
                           events.filter({ $0 == impression }).count == 1 else { return }
 
                     let implementation = Rokt.shared.roktImplementation
-                    testVC.dismiss(animated: false) {
-                        events.removeAll()
-                        implementation.execute(attributes: ["confirmation": "second"], config: cacheConfig)
-                    }
+                    events.removeAll()
+                    implementation.execute(attributes: ["confirmation": "second"], config: cacheConfig)
                     var dismissalStarted = false
                     var secondDismissed = false
                     expect { () -> Bool in
                         let hasImpression = events.contains { $0.countKey() == impression.countKey() }
-                        if !dismissalStarted, offersRequestCount >= 2, hasImpression {
+                        if !dismissalStarted,
+                           offersRequestCount >= 2,
+                           hasImpression,
+                           isOverlayPresentedAndSettled() {
                             dismissalStarted = true
                             testVC.dismiss(animated: false) {
                                 secondDismissed = true
                             }
                         }
-                        guard secondDismissed, offersRequestCount >= 2, hasImpression else {
+                        guard secondDismissed,
+                              testVC.presentedViewController == nil,
+                              offersRequestCount >= 2,
+                              hasImpression else {
                             return false
                         }
                         EventQueue.flush()
