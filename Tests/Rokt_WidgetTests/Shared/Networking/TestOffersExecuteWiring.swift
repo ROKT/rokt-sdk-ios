@@ -664,8 +664,7 @@ final class TestOffersExecuteWiring: XCTestCase {
         let cacheAttributes = cacheProperties.experienceCacheAttributes
 
         // The response and view state writes are asynchronous, and a busy host can delay them; wait for
-        // both to reach disk. The state file is read unmapped: polling a mapped file while the writer
-        // replaces it faults.
+        // both to reach disk.
         waitUntil({
             ExperienceCacheManager.getCachedExperienceResponse(
                 viewName: viewName, attributes: cacheAttributes, cacheDuration: cacheDuration

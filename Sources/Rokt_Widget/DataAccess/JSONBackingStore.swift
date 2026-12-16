@@ -20,9 +20,12 @@ protocol FileStorage: AnyObject {
 
 class JSONBackingStore: FileStorage {
     private let fileManager: FileManager
+    private let writeData: (Data, URL, Data.WritingOptions) throws -> Void
 
-    init(fileManager: FileManager = .default) {
+    init(fileManager: FileManager = .default,
+         writeData: @escaping (Data, URL, Data.WritingOptions) throws -> Void = { try $0.write(to: $1, options: $2) }) {
         self.fileManager = fileManager
+        self.writeData = writeData
     }
 
     func write<T: Encodable>(payload: T,
@@ -38,7 +41,11 @@ class JSONBackingStore: FileStorage {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             }
 
-            try encodedData.write(to: fileURL)
+            do {
+                try writeData(encodedData, fileURL, .atomic)
+            } catch where isOutOfSpaceError(error) {
+                try writeData(encodedData, fileURL, [])
+            }
             completion?(.success(()))
         } catch {
             completion?(.failure(error))
@@ -52,7 +59,7 @@ class JSONBackingStore: FileStorage {
                 return nil
             }
 
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            let data = try Data(contentsOf: url)
             let decodedData = try JSONDecoder().decode(T.self, from: data)
 
             completion?(.success(decodedData))
@@ -100,5 +107,19 @@ class JSONBackingStore: FileStorage {
         func isFailedToRemove(error: NSError) -> Bool {
             return error.domain == NSCocoaErrorDomain && error.code == 4
         }
+    }
+
+    private func isOutOfSpaceError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == ENOSPC {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isOutOfSpaceError(underlying)
+        }
+        return false
     }
 }

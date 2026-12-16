@@ -107,7 +107,7 @@ internal class ExperienceCacheManager {
             attributes: attributes)
         guard let fileUrl = getFileUrl(name: fileName) else { return nil }
         do {
-            return try Data(contentsOf: fileUrl, options: .mappedIfSafe)
+            return try Data(contentsOf: fileUrl)
         } catch {
             return nil
         }
@@ -230,7 +230,7 @@ internal class ExperienceCacheManager {
             pluginId: pluginId, viewName: viewName, attributes: attributes, generation: generation)
         guard let fileUrl = getFileUrl(name: fileName) else { return nil }
         do {
-            return try Data(contentsOf: fileUrl, options: .mappedIfSafe)
+            return try Data(contentsOf: fileUrl)
         } catch {
             return nil
         }
@@ -312,7 +312,7 @@ internal class ExperienceCacheManager {
                                                                             generation: generation)
         guard let fileUrl = getFileUrl(name: fileName) else { return nil }
         do {
-            return try Data(contentsOf: fileUrl, options: .mappedIfSafe)
+            return try Data(contentsOf: fileUrl)
         } catch {
             return nil
         }

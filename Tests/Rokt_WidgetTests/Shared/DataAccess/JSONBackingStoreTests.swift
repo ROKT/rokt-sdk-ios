@@ -70,6 +70,170 @@ final class JSONBackingStoreTests: XCTestCase {
         XCTAssertTrue(sut.isFileExistent(fileName: testFileName))
     }
 
+    func test_write_atomicOverwrite_concurrentReadsAlwaysDecodeCompletePayload() throws {
+        let store = try XCTUnwrap(sut)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("json-backing-store-atomic-\(UUID().uuidString)")
+            .appendingPathExtension("json")
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+
+        let firstPayload = ["value": String(repeating: "a", count: 4096)]
+        let secondPayload = ["value": String(repeating: "b", count: 8192)]
+        var initialError: Error?
+        store.write(payload: firstPayload, to: url) { result in
+            if case .failure(let error) = result { initialError = error }
+        }
+        XCTAssertNil(initialError)
+
+        let group = DispatchGroup()
+        let writerStarted = DispatchSemaphore(value: 0)
+        let readerStarted = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var writerFinished = false
+        var writeErrors: [Error] = []
+        var badReads = 0
+        var readCount = 0
+        var readsWhileWriting = 0
+        let lastWrittenPayload = secondPayload
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                lock.lock()
+                writerFinished = true
+                lock.unlock()
+                group.leave()
+            }
+            writerStarted.signal()
+            _ = readerStarted.wait(timeout: .now() + 5)
+            for index in 0..<101 {
+                let payload = index.isMultiple(of: 2) ? secondPayload : firstPayload
+                store.write(payload: payload, to: url) { result in
+                    if case .failure(let error) = result {
+                        lock.lock()
+                        writeErrors.append(error)
+                        lock.unlock()
+                    }
+                }
+            }
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { group.leave() }
+            _ = writerStarted.wait(timeout: .now() + 5)
+            readerStarted.signal()
+            while true {
+                lock.lock()
+                let wasWriting = !writerFinished
+                lock.unlock()
+                let decoded: [String: String]? = store.contentsOfFileAt(url: url, completion: nil)
+                lock.lock()
+                readCount += 1
+                if wasWriting {
+                    readsWhileWriting += 1
+                }
+                if decoded != firstPayload, decoded != secondPayload {
+                    badReads += 1
+                }
+                let done = writerFinished
+                lock.unlock()
+                if done { break }
+            }
+        }
+
+        XCTAssertEqual(group.wait(timeout: .now() + 30), .success, "concurrent write/read workers timed out")
+        let finalDecoded: [String: String]? = store.contentsOfFileAt(url: url, completion: nil)
+        XCTAssertTrue(writeErrors.isEmpty, "unexpected write errors: \(writeErrors)")
+        XCTAssertGreaterThan(readCount, 0)
+        XCTAssertGreaterThan(readsWhileWriting, 0, "expected concurrent reads while writes were in flight")
+        XCTAssertEqual(badReads, 0, "concurrent reads must always see a complete payload")
+        XCTAssertEqual(finalDecoded, lastWrittenPayload)
+    }
+
+    func test_write_outOfSpaceErrors_retriesNonAtomicallyAndSucceeds() {
+        let outOfSpaceErrors: [(String, NSError)] = [
+            ("cocoa", NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError)),
+            ("posix", NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))),
+            (
+                "wrapped",
+                NSError(domain: NSCocoaErrorDomain,
+                        code: NSFileWriteUnknownError,
+                        userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))])
+            )
+        ]
+
+        for (label, injectedError) in outOfSpaceErrors {
+            var recordedOptions: [Data.WritingOptions] = []
+            let store = JSONBackingStore { _, _, options in
+                recordedOptions.append(options)
+                if recordedOptions.count == 1 {
+                    throw injectedError
+                }
+            }
+
+            var completionCount = 0
+            var receivedError: Error?
+            store.write(payload: anyEncodable(), to: testFileURL()) { result in
+                completionCount += 1
+                if case .failure(let error) = result {
+                    receivedError = error
+                }
+            }
+
+            XCTAssertEqual(recordedOptions, [.atomic, []], "expected fallback retry for \(label) out-of-space error")
+            XCTAssertEqual(completionCount, 1, "expected single completion for \(label) out-of-space error")
+            XCTAssertNil(receivedError, "expected fallback retry to succeed for \(label) out-of-space error")
+        }
+    }
+
+    func test_write_unrelatedError_doesNotRetryAndReportsFailureOnce() {
+        let injectedError = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)
+        var recordedOptions: [Data.WritingOptions] = []
+        let store = JSONBackingStore { _, _, options in
+            recordedOptions.append(options)
+            throw injectedError
+        }
+
+        var completionCount = 0
+        var receivedError: NSError?
+        store.write(payload: anyEncodable(), to: testFileURL()) { result in
+            completionCount += 1
+            if case .failure(let error) = result {
+                receivedError = error as NSError
+            }
+        }
+
+        XCTAssertEqual(recordedOptions, [.atomic])
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(receivedError?.domain, NSCocoaErrorDomain)
+        XCTAssertEqual(receivedError?.code, NSFileWriteNoPermissionError)
+    }
+
+    func test_write_outOfSpaceRetryFails_reportsRetryFailureOnce() {
+        let initialError = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError)
+        let retryError = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+        var recordedOptions: [Data.WritingOptions] = []
+        let store = JSONBackingStore { _, _, options in
+            recordedOptions.append(options)
+            throw recordedOptions.count == 1 ? initialError : retryError
+        }
+
+        var completionCount = 0
+        var receivedError: NSError?
+        store.write(payload: anyEncodable(), to: testFileURL()) { result in
+            completionCount += 1
+            if case .failure(let error) = result {
+                receivedError = error as NSError
+            }
+        }
+
+        XCTAssertEqual(recordedOptions, [.atomic, []])
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(receivedError?.domain, NSPOSIXErrorDomain)
+        XCTAssertEqual(receivedError?.code, Int(ENOSPC))
+    }
+
     private func testFileURL() -> URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(testFileName)

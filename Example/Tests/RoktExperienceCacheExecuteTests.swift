@@ -102,9 +102,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
         .toEventually(beTrue(), timeout: .seconds(10), description: "cached plugin view state")
     }
 
-    /// Reads unmapped rather than via `getCachedPluginViewStateFileData`, which uses `.mappedIfSafe`:
-    /// polling a mapped file while the writer replaces it faults the test host, whereas an unmapped
-    /// half-written read just fails to decode and is retried.
+    /// Reads the cached plugin view state file directly while polling for the asynchronous write.
     func cachedPluginViewState(pluginId: String, cacheProperties: LayoutPageCacheProperties) -> RoktPluginViewState? {
         let fileName = ExperienceCacheUtils.getPluginViewStateFileName(
             pluginId: pluginId,
