@@ -122,7 +122,10 @@ final class TestForwardPaymentPurchaseCoordinator: XCTestCase {
         let orch = PaymentOrchestrator()
         seedDeferredBuiltInCardForwardPaymentReady(orch: orch)
 
-        registerPurchaseMock(statusCode: 503, body: "{}")
+        var requestCount = 0
+        registerPurchaseMock(statusCode: 503, body: "{}") { _ in
+            requestCount += 1
+        }
         installMockingHTTPClient()
 
         let sut = makeCoordinator(orch: orch, finalizeLog: finalizeLog, hideLoadingExpectation: hideExp)
@@ -130,6 +133,7 @@ final class TestForwardPaymentPurchaseCoordinator: XCTestCase {
         sut.performForwardPaymentCartPurchase(executeId: executeId, event: makeForwardPaymentEvent())
 
         wait(for: [hideExp], timeout: 3.0)
+        XCTAssertEqual(requestCount, 1, "Charging POST must not auto-retry on HTTP 503")
         XCTAssertTrue(finalizeLog.invocations.isEmpty, "Retryable transport failure must not call forwardPaymentFinalized")
         XCTAssertFalse(orch.isBuiltInCardForwardPaymentInFlight(), "Restore moves cardInFlight back to card")
         XCTAssertNotNil(orch.beginBuiltInCardForwardPaymentIfReady(), "Buyer can start a second cart purchase after restore")

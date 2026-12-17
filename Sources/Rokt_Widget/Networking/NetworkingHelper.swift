@@ -78,7 +78,8 @@ class NetworkingHelper {
                            onRequestStart: (() -> Void)? = nil,
                            success: ((NSDictionary, Data?, ResponseHeaders?) -> Void)? = nil,
                            failure: ((Error, Int?, String) -> Void)? = nil,
-                           retryCount: Int = 0) {
+                           retryCount: Int = 0,
+                           allowRetry: Bool = true) {
         guard let resolvedClient = shared.httpClient as? RoktHTTPClient else { return }
 
         resolvedClient.startRequestWith(
@@ -91,14 +92,15 @@ class NetworkingHelper {
             completionHandler: { requestResult in
                 processHTTPRequestResult(httpResult: requestResult,
                                          success: success) { error, errorCode, errorReponse in
-                    if retriableResponse(error: error, code: errorCode) && retryCount < maxRetries {
+                    if allowRetry && retriableResponse(error: error, code: errorCode) && retryCount < maxRetries {
                         performPost(url: url,
                                     body: body,
                                     headers: headers,
                                     onRequestStart: onRequestStart,
                                     success: success,
                                     failure: failure,
-                                    retryCount: retryCount + 1)
+                                    retryCount: retryCount + 1,
+                                    allowRetry: allowRetry)
                     } else {
                         failure?(error, errorCode, errorReponse)
                     }

@@ -220,7 +220,11 @@ class TestNetworkingHelper: XCTestCase {
 
     // performPost's happy path is covered indirectly through forwardPayment; these drive the
     // retry branch itself, which decides whether the recursive call happens at all.
-    private func runPerformPost(statusCode: Int, onRequest: @escaping () -> Void) -> Int? {
+    private func runPerformPost(
+        statusCode: Int,
+        allowRetry: Bool? = nil,
+        onRequest: @escaping () -> Void
+    ) -> Int? {
         let expectation = expectation(description: "performPost completes")
         let originalClient = NetworkingHelper.shared.httpClient
         defer {
@@ -235,15 +239,28 @@ class TestNetworkingHelper: XCTestCase {
         NetworkingHelper.shared.httpClient = makeMockHTTPClient()
 
         var failureStatusCode: Int?
-        NetworkingHelper.performPost(
-            url: url.absoluteString,
-            body: [:],
-            success: { _, _, _ in XCTFail("Expected \(statusCode) to be reported as a failure") },
-            failure: { _, code, _ in
-                failureStatusCode = code
-                expectation.fulfill()
-            }
-        )
+        if let allowRetry {
+            NetworkingHelper.performPost(
+                url: url.absoluteString,
+                body: [:],
+                success: { _, _, _ in XCTFail("Expected \(statusCode) to be reported as a failure") },
+                failure: { _, code, _ in
+                    failureStatusCode = code
+                    expectation.fulfill()
+                },
+                allowRetry: allowRetry
+            )
+        } else {
+            NetworkingHelper.performPost(
+                url: url.absoluteString,
+                body: [:],
+                success: { _, _, _ in XCTFail("Expected \(statusCode) to be reported as a failure") },
+                failure: { _, code, _ in
+                    failureStatusCode = code
+                    expectation.fulfill()
+                }
+            )
+        }
 
         waitForExpectations(timeout: 10.0)
         return failureStatusCode
@@ -255,6 +272,14 @@ class TestNetworkingHelper: XCTestCase {
 
         XCTAssertEqual(statusCode, 500)
         XCTAssertEqual(requestCount, maxRetries + 1, "initial attempt plus \(maxRetries) retries")
+    }
+
+    func test_performPost_doesNotRetryRetryableStatusWhenRetryDisabled() {
+        var requestCount = 0
+        let statusCode = runPerformPost(statusCode: 500, allowRetry: false) { requestCount += 1 }
+
+        XCTAssertEqual(statusCode, 500)
+        XCTAssertEqual(requestCount, 1, "allowRetry: false must send the POST at most once")
     }
 
     func test_performPost_doesNotRetryNonRetryableStatus() {
@@ -847,4 +872,46 @@ class TestNetworkingHelper: XCTestCase {
         XCTAssertFalse(hasSessionTokenHeader)
     }
 
+    func test_forwardPayment_doesNotAutoRetryOnServerError() {
+        let expectation = expectation(description: "forwardPayment fails after single attempt on 503")
+        let originalEnvironment = config.environment
+        let originalTagId = Rokt.shared.roktImplementation.roktTagId
+        let originalClient = NetworkingHelper.shared.httpClient
+
+        defer {
+            config.environment = originalEnvironment
+            Rokt.shared.roktImplementation.roktTagId = originalTagId
+            NetworkingHelper.shared.httpClient = originalClient
+            Mocker.removeAll()
+        }
+
+        Rokt.setEnvironment(environment: .Stage)
+        Rokt.shared.roktImplementation.roktTagId = "test-tag-id"
+
+        var requestCount = 0
+        let purchaseURL = URL(string: "https://apps.stage.rokt.com/rokt-mobile/v1/cart/purchase")!
+        var mock = Mock(url: purchaseURL, dataType: .json, statusCode: 503, data: [.post: Data("{}".utf8)])
+        mock.onRequest = { _, _ in
+            requestCount += 1
+        }
+        mock.register()
+        NetworkingHelper.shared.httpClient = makeMockHTTPClient()
+
+        var failureStatusCode: Int?
+        RoktNetWorkAPI.forwardPayment(
+            request: makeForwardPaymentRequest(),
+            success: { _ in
+                XCTFail("Expected forwardPayment to report 503 as failure")
+            },
+            failure: { _, statusCode, _ in
+                failureStatusCode = statusCode
+                expectation.fulfill()
+            }
+        )
+
+        waitForExpectations(timeout: 5.0)
+
+        XCTAssertEqual(failureStatusCode, 503)
+        XCTAssertEqual(requestCount, 1, "Charging POST must not auto-retry on 5xx")
+    }
 }

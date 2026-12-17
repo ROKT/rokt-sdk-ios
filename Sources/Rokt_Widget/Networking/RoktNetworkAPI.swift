@@ -409,6 +409,7 @@ internal class RoktNetWorkAPI {
                     callStack: callStack)
                 RoktLogger.shared.verbose(callStack)
                 failure?(error, statusCode, response)
-            })
+            },
+            allowRetry: false)
     }
 }
