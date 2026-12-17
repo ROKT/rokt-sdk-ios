@@ -21,7 +21,7 @@ class RoktLayoutViewModel: ObservableObject {
     internal let location: String
     private let config: RoktConfig?
     private let placementOptions: RoktPlacementOptions?
-    private let onRoktEvent: ((RoktEvent) -> Void)?
+    private var onRoktEvent: ((RoktEvent) -> Void)?
     private let usesDeferredPreparation: Bool
     private var preparedAttributes: [String: String]?
     private var isTriggeredProvider: (() -> Bool)?
@@ -31,6 +31,7 @@ class RoktLayoutViewModel: ObservableObject {
     private var hasPendingBusyRetry = false
     private var preparationGeneration: UInt64 = 0
     private var deferredSessionGeneration: UInt64?
+    private var lastInvalidationToken: AnyHashable?
     private var inFlightLoader: ScopedLayoutLoader?
     private var displayedLoader: ScopedLayoutLoader?
     private var onSizeChanged: ((CGFloat) -> Void)?
@@ -69,18 +70,51 @@ class RoktLayoutViewModel: ObservableObject {
         self.onRoktEvent = onRoktEvent
     }
 
+    /// Inputs from the most recent `RoktLayout` body evaluation.
+    ///
+    /// SwiftUI runs `onAppear` and `onChange` actions with the view values captured when the
+    /// modifier was created, which can be the previous render. Handlers read these instead so a
+    /// rebuilt parent's preparer, binding, token and event callback are the ones used.
+    struct RenderInputs {
+        let isTriggered: () -> Bool
+        let prepareAttributes: AttributePreparer?
+        let invalidationToken: AnyHashable?
+    }
+
+    private(set) var renderInputs: RenderInputs?
+
+    func updateRenderInputs(
+        isTriggered: @escaping () -> Bool,
+        prepareAttributes: AttributePreparer?,
+        invalidationToken: AnyHashable?,
+        onEvent: ((RoktEvent) -> Void)?
+    ) {
+        renderInputs = RenderInputs(
+            isTriggered: isTriggered,
+            prepareAttributes: prepareAttributes,
+            invalidationToken: invalidationToken
+        )
+        updateEventHandler(onEvent)
+    }
+
+    func updateEventHandler(_ onEvent: ((RoktEvent) -> Void)?) {
+        onRoktEvent = onEvent
+    }
+
     func handleAppear(
         isTriggered: @escaping () -> Bool,
-        prepareAttributes: AttributePreparer?
+        prepareAttributes: AttributePreparer?,
+        invalidationToken: AnyHashable? = nil
     ) {
         invalidateStaleSessionStateIfNeeded()
         isMounted = true
         isTriggeredProvider = isTriggered
+        lastInvalidationToken = invalidationToken
         executedForCurrentTrigger = false
         hasPendingBusyRetry = false
         if let attributes = preparedAttributes {
             if isTriggered() {
-                execute(with: attributes, sessionGeneration: deferredSessionGeneration)
+                execute(with: attributes, sessionGeneration: deferredSessionGeneration, eventHandler: onRoktEvent)
             }
             return
         }
@@ -90,16 +124,30 @@ class RoktLayoutViewModel: ObservableObject {
     func handleTriggerChange(
         _ isTriggered: Bool,
         isTriggeredProvider: @escaping () -> Bool,
-        prepareAttributes: AttributePreparer?
+        prepareAttributes: AttributePreparer?,
+        invalidationToken: AnyHashable? = nil
     ) {
         invalidateStaleSessionStateIfNeeded()
         self.isTriggeredProvider = isTriggeredProvider
+        let tokenChanged = usesDeferredPreparation && invalidationToken != lastInvalidationToken
+        lastInvalidationToken = invalidationToken
         if !isTriggered {
             executedForCurrentTrigger = false
             hasPendingBusyRetry = false
+            if tokenChanged {
+                invalidatePreparedStateAndCloseDisplayedLayout()
+            }
             return
         }
         guard isMounted else { return }
+        if tokenChanged {
+            executedForCurrentTrigger = false
+            hasPendingBusyRetry = false
+            invalidatePreparedStateAndCloseDisplayedLayout()
+            guard isTriggeredProvider() else { return }
+            startPreparationIfNeeded(using: prepareAttributes)
+            return
+        }
         if let attributes = preparedAttributes {
             if usesDeferredPreparation {
                 guard isTriggeredProvider() else {
@@ -109,9 +157,40 @@ class RoktLayoutViewModel: ObservableObject {
                 }
                 guard !executedForCurrentTrigger else { return }
             }
-            execute(with: attributes, sessionGeneration: deferredSessionGeneration)
+            execute(with: attributes, sessionGeneration: deferredSessionGeneration, eventHandler: onRoktEvent)
         } else {
             startPreparationIfNeeded(using: prepareAttributes)
+        }
+    }
+
+    func handleInvalidationTokenChange(
+        _ invalidationToken: AnyHashable?,
+        isTriggeredProvider: @escaping () -> Bool,
+        prepareAttributes: AttributePreparer?
+    ) {
+        guard usesDeferredPreparation else { return }
+        guard invalidationToken != lastInvalidationToken else { return }
+        lastInvalidationToken = invalidationToken
+        invalidateStaleSessionStateIfNeeded()
+        self.isTriggeredProvider = isTriggeredProvider
+        executedForCurrentTrigger = false
+        hasPendingBusyRetry = false
+        invalidatePreparedStateAndCloseDisplayedLayout()
+        // A token change never prepares while the trigger is false: the next rising edge prepares
+        // with current inputs, so providers keep the trigger gate on side effects.
+        guard isMounted, isTriggeredProvider() else { return }
+        startPreparationIfNeeded(using: prepareAttributes)
+    }
+
+    private func invalidatePreparedStateAndCloseDisplayedLayout() {
+        isPreparing = false
+        preparedAttributes = nil
+        deferredSessionGeneration = nil
+        inFlightLoader = nil
+        preparationGeneration &+= 1
+        if displayedLoader != nil {
+            displayedLoader = nil
+            closeEmbedded()
         }
     }
 
@@ -121,6 +200,7 @@ class RoktLayoutViewModel: ObservableObject {
         executedForCurrentTrigger = false
         hasPendingBusyRetry = false
         isTriggeredProvider = nil
+        lastInvalidationToken = nil
         preparationGeneration &+= 1
         if usesDeferredPreparation {
             preparedAttributes = nil
@@ -132,9 +212,11 @@ class RoktLayoutViewModel: ObservableObject {
     }
 
     private func invalidateStaleSessionStateIfNeeded() {
-        guard usesDeferredPreparation,
-              let activeSessionGeneration = deferredSessionGeneration,
-              activeSessionGeneration != Rokt.shared.roktImplementation.sessionGeneration else {
+        guard usesDeferredPreparation else { return }
+        let currentSessionGeneration = Rokt.shared.roktImplementation.sessionGeneration
+        let preparedSessionStale = deferredSessionGeneration.map { $0 != currentSessionGeneration } ?? false
+        let displayedSessionStale = displayedLoader.map { $0.sessionGeneration != currentSessionGeneration } ?? false
+        guard preparedSessionStale || displayedSessionStale else {
             return
         }
         isPreparing = false
@@ -158,19 +240,22 @@ class RoktLayoutViewModel: ObservableObject {
         let generation = preparationGeneration
         let sessionGeneration = Rokt.shared.roktImplementation.sessionGeneration
         deferredSessionGeneration = sessionGeneration
+        let eventHandler = onRoktEvent
         prepareAttributes { [weak self] attributes in
             if Thread.isMainThread {
                 self?.completePreparation(
                     attributes,
                     generation: generation,
-                    sessionGeneration: sessionGeneration
+                    sessionGeneration: sessionGeneration,
+                    eventHandler: eventHandler
                 )
             } else {
                 DispatchQueue.main.async { [weak self] in
                     self?.completePreparation(
                         attributes,
                         generation: generation,
-                        sessionGeneration: sessionGeneration
+                        sessionGeneration: sessionGeneration,
+                        eventHandler: eventHandler
                     )
                 }
             }
@@ -180,7 +265,8 @@ class RoktLayoutViewModel: ObservableObject {
     private func completePreparation(
         _ attributes: [String: String]?,
         generation: UInt64,
-        sessionGeneration: UInt64
+        sessionGeneration: UInt64,
+        eventHandler: ((RoktEvent) -> Void)?
     ) {
         guard isMounted, isPreparing, generation == preparationGeneration else { return }
         isPreparing = false
@@ -195,7 +281,8 @@ class RoktLayoutViewModel: ObservableObject {
         preparedAttributes = attributes
         deferredSessionGeneration = sessionGeneration
         if isTriggeredProvider?() == true, !executedForCurrentTrigger {
-            execute(with: attributes, sessionGeneration: sessionGeneration)
+            // The execution a preparation produces reports to the callback captured when it started.
+            execute(with: attributes, sessionGeneration: sessionGeneration, eventHandler: eventHandler)
         }
     }
 
@@ -281,7 +368,11 @@ class RoktLayoutViewModel: ObservableObject {
         closeEmbedded()
     }
 
-    private func retryExecuteAfterBusy(for generation: UInt64, sessionGeneration: UInt64) {
+    private func retryExecuteAfterBusy(
+        for generation: UInt64,
+        sessionGeneration: UInt64,
+        eventHandler: ((RoktEvent) -> Void)?
+    ) {
         invalidateStaleSessionStateIfNeeded()
         guard isMounted,
               !isPreparing,
@@ -292,10 +383,14 @@ class RoktLayoutViewModel: ObservableObject {
               let attributes = preparedAttributes else {
             return
         }
-        execute(with: attributes, sessionGeneration: sessionGeneration)
+        execute(with: attributes, sessionGeneration: sessionGeneration, eventHandler: eventHandler)
     }
 
-    private func execute(with attributes: [String: String], sessionGeneration: UInt64?) {
+    private func execute(
+        with attributes: [String: String],
+        sessionGeneration: UInt64?,
+        eventHandler: ((RoktEvent) -> Void)?
+    ) {
         if usesDeferredPreparation {
             guard let sessionGeneration,
                   sessionGeneration == Rokt.shared.roktImplementation.sessionGeneration else {
@@ -315,7 +410,12 @@ class RoktLayoutViewModel: ObservableObject {
         }
         let idleRetry: (() -> Void)? = deferredSession.map { activeSession in
             { [weak self] in
-                self?.retryExecuteAfterBusy(for: generation, sessionGeneration: activeSession)
+                // A busy retry reports to the same callback the rejected attempt was given.
+                self?.retryExecuteAfterBusy(
+                    for: generation,
+                    sessionGeneration: activeSession,
+                    eventHandler: eventHandler
+                )
             }
         }
         let accepted = Rokt.shared.roktImplementation.swiftUiExecute(
@@ -324,7 +424,7 @@ class RoktLayoutViewModel: ObservableObject {
             layout: loader,
             config: config,
             placementOptions: placementOptions,
-            onRoktEvent: onRoktEvent,
+            onRoktEvent: eventHandler,
             replaceInFlightLayout: !usesDeferredPreparation,
             onIdleRetry: idleRetry,
             expectedSessionGeneration: deferredSession

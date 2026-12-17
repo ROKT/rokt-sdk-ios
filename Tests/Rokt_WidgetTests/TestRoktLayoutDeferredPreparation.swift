@@ -16,6 +16,7 @@ final class TestRoktLayoutDeferredPreparation: XCTestCase {
         let hasConfig: Bool
         let timestamp: Int64?
         let hasEventHandler: Bool
+        let eventHandler: ((RoktEvent) -> Void)?
         let replaceInFlightLayout: Bool
         let hasIdleRetry: Bool
     }
@@ -46,6 +47,7 @@ final class TestRoktLayoutDeferredPreparation: XCTestCase {
                     hasConfig: config != nil,
                     timestamp: placementOptions?.jointSdkSelectPlacements,
                     hasEventHandler: onRoktEvent != nil,
+                    eventHandler: onRoktEvent,
                     replaceInFlightLayout: replaceInFlightLayout,
                     hasIdleRetry: onIdleRetry != nil
                 )
@@ -1701,6 +1703,582 @@ final class TestRoktLayoutDeferredPreparation: XCTestCase {
         XCTAssertEqual(stateBagSpy.addedStateIds.count, 0)
         XCTAssertEqual(realImpl.getSessionId(), "sess-new")
         XCTAssertEqual(httpClient.requestCount, 1)
+    }
+
+    func test_deferredPreparation_invalidationTokenChange_closesDisplayedLayoutAndPreparesFresh() throws {
+        let viewModel = RoktLayoutViewModel(
+            identifier: "CheckoutView",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        var isTriggered = true
+        var prepareCalls = 0
+        viewModel.handleAppear(isTriggered: { isTriggered }, prepareAttributes: { completion in
+            prepareCalls += 1
+            completion(["attempt": "1"])
+        }, invalidationToken: "v1")
+        XCTAssertEqual(prepareCalls, 1)
+        let firstExecution = try XCTUnwrap(recordingImplementation.executions.first)
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+        XCTAssertEqual(firstExecution.attributes, ["attempt": "1"])
+
+        var collapsedHeights: [CGFloat] = []
+        let firstLoader = firstExecution.layout
+        firstLoader?.load(onSizeChanged: { collapsedHeights.append($0) }, injectedView: { Text("First") })
+
+        // Re-showing without a token change reuses cached attributes and keeps the displayed layout.
+        isTriggered = false
+        viewModel.handleTriggerChange(
+            false,
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { _ in XCTFail("Unchanged token should not re-prepare") },
+            invalidationToken: "v1"
+        )
+        XCTAssertTrue(collapsedHeights.isEmpty)
+        if case .empty = viewModel.state {
+            XCTFail("Expected displayed layout to stay mounted when token is unchanged")
+        }
+
+        isTriggered = true
+        viewModel.handleTriggerChange(
+            true,
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { _ in XCTFail("Unchanged token should reuse cached attributes") },
+            invalidationToken: "v1"
+        )
+        XCTAssertEqual(prepareCalls, 1)
+        XCTAssertEqual(recordingImplementation.executions.count, 2)
+
+        // Changing the invalidation token while displayed closes the placement immediately and re-prepares.
+        var pendingCompletion: (([String: String]?) -> Void)?
+        viewModel.handleInvalidationTokenChange(
+            "v2",
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { completion in
+                prepareCalls += 1
+                pendingCompletion = completion
+            }
+        )
+        XCTAssertEqual(collapsedHeights, [0])
+        if case .ready = viewModel.state {
+            XCTFail("Expected displayed layout to close immediately when invalidationToken changes")
+        }
+        XCTAssertEqual(prepareCalls, 2)
+        try XCTUnwrap(pendingCompletion)(["attempt": "2", "noTargeting": "true"])
+        XCTAssertEqual(recordingImplementation.executions.count, 3)
+        let thirdExecution = try XCTUnwrap(recordingImplementation.executions.last)
+        XCTAssertEqual(thirdExecution.attributes, ["attempt": "2", "noTargeting": "true"])
+
+        // Stale loader controls from the closed placement are ignored.
+        firstLoader?.closeEmbedded()
+        XCTAssertEqual(collapsedHeights, [0])
+    }
+
+    func test_deferredPreparation_sessionSwitchWhileHiddenClosesDisplayedLayout() throws {
+        let viewModel = RoktLayoutViewModel(
+            identifier: "CheckoutView",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        var isTriggered = true
+        viewModel.handleAppear(isTriggered: { isTriggered }, prepareAttributes: { $0(["attempt": "1"]) })
+        let firstLoader = try XCTUnwrap(recordingImplementation.executions.first?.layout)
+        var collapsedHeights: [CGFloat] = []
+        firstLoader.load(onSizeChanged: { collapsedHeights.append($0) }, injectedView: { Text("First") })
+
+        isTriggered = false
+        viewModel.handleTriggerChange(false, isTriggeredProvider: { isTriggered }, prepareAttributes: { _ in })
+        XCTAssertTrue(collapsedHeights.isEmpty)
+
+        recordingImplementation.clearSession()
+        isTriggered = true
+        viewModel.handleTriggerChange(true, isTriggeredProvider: { isTriggered }, prepareAttributes: { $0(nil) })
+        XCTAssertEqual(collapsedHeights, [0])
+        if case .ready = viewModel.state {
+            XCTFail("Expected stale displayed layout to close after a session switch while hidden")
+        }
+    }
+
+    func test_deferredPreparation_invalidationTokenChangeWhileHiddenClosesDisplayedLayoutAndWaitsForRisingEdge() throws {
+        let viewModel = RoktLayoutViewModel(
+            identifier: "CheckoutView",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        var isTriggered = true
+        var prepareCalls = 0
+        viewModel.handleAppear(
+            isTriggered: { isTriggered },
+            prepareAttributes: { completion in
+                prepareCalls += 1
+                completion(["attempt": "1"])
+            },
+            invalidationToken: "v1"
+        )
+        let firstLoader = try XCTUnwrap(recordingImplementation.executions.first?.layout)
+        var collapsedHeights: [CGFloat] = []
+        firstLoader.load(onSizeChanged: { collapsedHeights.append($0) }, injectedView: { Text("First") })
+
+        isTriggered = false
+        viewModel.handleTriggerChange(
+            false,
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { _ in
+                XCTFail("Falling edge should not prepare")
+            },
+            invalidationToken: "v1"
+        )
+        XCTAssertTrue(collapsedHeights.isEmpty)
+
+        viewModel.handleInvalidationTokenChange(
+            "v2",
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { _ in
+                XCTFail("Token change while untriggered should not prepare")
+            }
+        )
+        XCTAssertEqual(collapsedHeights, [0])
+        if case .ready = viewModel.state {
+            XCTFail("Expected displayed embedded layout to close on token change while hidden")
+        }
+        XCTAssertEqual(prepareCalls, 1)
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+
+        isTriggered = true
+        viewModel.handleTriggerChange(
+            true,
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { completion in
+                prepareCalls += 1
+                completion(["attempt": "2"])
+            },
+            invalidationToken: "v2"
+        )
+        XCTAssertEqual(prepareCalls, 2)
+        XCTAssertEqual(recordingImplementation.executions.count, 2)
+        XCTAssertEqual(recordingImplementation.executions.last?.attributes, ["attempt": "2"])
+
+        let secondLoader = try XCTUnwrap(recordingImplementation.executions.last?.layout)
+        var secondCollapsedHeights: [CGFloat] = []
+        secondLoader.load(onSizeChanged: { secondCollapsedHeights.append($0) }, injectedView: { Text("Second") })
+
+        isTriggered = false
+        viewModel.handleTriggerChange(
+            false,
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { _ in
+                XCTFail("Falling edge with token change should not prepare")
+            },
+            invalidationToken: "v3"
+        )
+        XCTAssertEqual(secondCollapsedHeights, [0])
+        if case .ready = viewModel.state {
+            XCTFail("Expected displayed embedded layout to close on falling edge with token change")
+        }
+        XCTAssertEqual(prepareCalls, 2)
+
+        isTriggered = true
+        viewModel.handleTriggerChange(
+            true,
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { completion in
+                prepareCalls += 1
+                completion(["attempt": "3"])
+            },
+            invalidationToken: "v3"
+        )
+        XCTAssertEqual(prepareCalls, 3)
+        XCTAssertEqual(recordingImplementation.executions.count, 3)
+        XCTAssertEqual(recordingImplementation.executions.last?.attributes, ["attempt": "3"])
+    }
+
+    func test_deferredPreparation_invalidationTokenChange_cancelsInFlightPreparationAndQueuedRetry() {
+        let viewModel = RoktLayoutViewModel(
+            identifier: "CheckoutView",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        var isTriggered = true
+        var firstCompletion: (([String: String]?) -> Void)?
+        viewModel.handleAppear(isTriggered: { isTriggered }, prepareAttributes: { completion in
+            firstCompletion = completion
+        }, invalidationToken: "v1")
+        XCTAssertNotNil(firstCompletion)
+
+        isTriggered = false
+        viewModel.handleInvalidationTokenChange("v2", isTriggeredProvider: { isTriggered }, prepareAttributes: { _ in })
+        // Flip live trigger true before delivering the old completion to prove generation invalidation,
+        // not the live trigger check, drops the stale completion.
+        isTriggered = true
+        firstCompletion?(["attempt": "stale"])
+        XCTAssertTrue(recordingImplementation.executions.isEmpty)
+
+        recordingImplementation.shouldAcceptExecute = false
+        viewModel.handleTriggerChange(
+            true,
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { completion in
+                completion(["attempt": "busy"])
+            },
+            invalidationToken: "v2"
+        )
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+        XCTAssertEqual(recordingImplementation.pendingIdleRetries.count, 1)
+
+        isTriggered = false
+        viewModel.handleInvalidationTokenChange("v3", isTriggeredProvider: { isTriggered }, prepareAttributes: { _ in })
+        isTriggered = true
+        recordingImplementation.shouldAcceptExecute = true
+        recordingImplementation.drainIdleRetries()
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+    }
+
+    func test_deferredPreparation_invalidationTokenChange_cancelsInFlightPreparationAndRepreparesInPlace() throws {
+        let viewModel = RoktLayoutViewModel(
+            identifier: "CheckoutView",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        var isTriggered = true
+        var completions: [([String: String]?) -> Void] = []
+        viewModel.handleAppear(isTriggered: { isTriggered }, prepareAttributes: { completion in
+            completions.append(completion)
+        }, invalidationToken: "v1")
+        XCTAssertEqual(completions.count, 1)
+
+        viewModel.handleInvalidationTokenChange(
+            "v2",
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { completion in
+                completions.append(completion)
+            }
+        )
+        XCTAssertEqual(completions.count, 2)
+
+        let staleCompletion = try XCTUnwrap(completions.first)
+        staleCompletion(["email": "user@example.invalid"])
+        XCTAssertTrue(recordingImplementation.executions.isEmpty)
+
+        let freshCompletion = try XCTUnwrap(completions.last)
+        freshCompletion(["email": "user@example.invalid", "noTargeting": "true"])
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+        let firstExecution = try XCTUnwrap(recordingImplementation.executions.first)
+        XCTAssertEqual(
+            firstExecution.attributes,
+            ["email": "user@example.invalid", "noTargeting": "true"]
+        )
+
+        // Simultaneous trigger rising edge and new token prepares once and ignores the duplicate token callback.
+        isTriggered = false
+        viewModel.handleTriggerChange(
+            false,
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { _ in },
+            invalidationToken: "v2"
+        )
+        isTriggered = true
+        var risingEdgePrepareCalls = 0
+        viewModel.handleTriggerChange(
+            true,
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { completion in
+                risingEdgePrepareCalls += 1
+                completion(["attempt": "3"])
+            },
+            invalidationToken: "v3"
+        )
+        viewModel.handleInvalidationTokenChange("v3", isTriggeredProvider: { isTriggered }, prepareAttributes: { _ in
+            XCTFail("Token already consumed by rising edge should not start a duplicate preparation")
+        })
+        XCTAssertEqual(risingEdgePrepareCalls, 1)
+        XCTAssertEqual(recordingImplementation.executions.count, 2)
+    }
+
+    func test_deferredPreparation_tokenOnlyCaller_simultaneousTriggerAndTokenChangeReprepares() throws {
+        let viewModel = RoktLayoutViewModel(
+            identifier: "CheckoutView",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        var isTriggered = false
+        viewModel.handleAppear(
+            isTriggered: { isTriggered },
+            prepareAttributes: { $0(["email": "user@example.invalid"]) },
+            invalidationToken: "v1"
+        )
+        XCTAssertTrue(recordingImplementation.executions.isEmpty)
+
+        isTriggered = true
+        viewModel.handleTriggerChange(
+            true,
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { $0(["email": "user@example.invalid", "noTargeting": "true"]) },
+            invalidationToken: "v2"
+        )
+        viewModel.handleInvalidationTokenChange("v2", isTriggeredProvider: { isTriggered }, prepareAttributes: { _ in
+            XCTFail("Duplicate token callback after simultaneous trigger should not re-prepare")
+        })
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+        let execution = try XCTUnwrap(recordingImplementation.executions.first)
+        XCTAssertEqual(
+            execution.attributes,
+            ["email": "user@example.invalid", "noTargeting": "true"]
+        )
+    }
+
+    func test_retainedLayout_replacedEventCallbackReceivesLaterExecutionEvents() throws {
+        var deliveredTo: [String] = []
+        let viewModel = RoktLayoutViewModel(
+            identifier: "OrderComplete",
+            location: "Location1",
+            attributes: ["email": "user@example.invalid"],
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: { _ in deliveredTo.append("A") }
+        )
+        var isTriggered = true
+        viewModel.handleAppear(isTriggered: { isTriggered }, prepareAttributes: nil)
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+        try XCTUnwrap(recordingImplementation.executions.last?.eventHandler)(RoktEvent.PlacementReady(identifier: nil))
+        XCTAssertEqual(deliveredTo, ["A"])
+
+        viewModel.updateEventHandler { _ in deliveredTo.append("B") }
+        isTriggered = false
+        viewModel.handleTriggerChange(false, isTriggeredProvider: { isTriggered }, prepareAttributes: nil)
+        isTriggered = true
+        viewModel.handleTriggerChange(true, isTriggeredProvider: { isTriggered }, prepareAttributes: nil)
+        XCTAssertEqual(recordingImplementation.executions.count, 2)
+        try XCTUnwrap(recordingImplementation.executions.last?.eventHandler)(RoktEvent.PlacementReady(identifier: nil))
+        XCTAssertEqual(deliveredTo, ["A", "B"])
+
+        viewModel.updateEventHandler(nil)
+        isTriggered = false
+        viewModel.handleTriggerChange(false, isTriggeredProvider: { isTriggered }, prepareAttributes: nil)
+        isTriggered = true
+        viewModel.handleTriggerChange(true, isTriggeredProvider: { isTriggered }, prepareAttributes: nil)
+        XCTAssertEqual(recordingImplementation.executions.count, 3)
+        XCTAssertFalse(try XCTUnwrap(recordingImplementation.executions.last).hasEventHandler)
+        XCTAssertEqual(deliveredTo, ["A", "B"])
+    }
+
+    func test_deferredPreparation_executionReportsToCallbackCapturedWhenPreparationStarted() throws {
+        var deliveredTo: [String] = []
+        let viewModel = RoktLayoutViewModel(
+            identifier: "OrderComplete",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: { _ in deliveredTo.append("A") }
+        )
+        var isTriggered = true
+        var pendingCompletion: (([String: String]?) -> Void)?
+        viewModel.handleAppear(isTriggered: { isTriggered }, prepareAttributes: { completion in
+            pendingCompletion = completion
+        }, invalidationToken: "v1")
+
+        // A parent re-render supplies callback B while A's preparation is still pending.
+        viewModel.updateEventHandler { _ in deliveredTo.append("B") }
+        try XCTUnwrap(pendingCompletion)(["attempt": "1"])
+        try XCTUnwrap(recordingImplementation.executions.last?.eventHandler)(RoktEvent.PlacementReady(identifier: nil))
+        XCTAssertEqual(deliveredTo, ["A"])
+
+        // A token invalidation prepares with B, so its execution reports to B.
+        viewModel.handleInvalidationTokenChange(
+            "v2",
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: { $0(["attempt": "2"]) }
+        )
+        XCTAssertEqual(recordingImplementation.executions.count, 2)
+        try XCTUnwrap(recordingImplementation.executions.last?.eventHandler)(RoktEvent.PlacementReady(identifier: nil))
+        XCTAssertEqual(deliveredTo, ["A", "B"])
+    }
+
+    func test_deferredPreparation_mountScopedBusyRetryUsesSameCallbackAsItsAttempt() throws {
+        for replacement in ["B", nil] as [String?] {
+            recordingImplementation.executions.removeAll()
+            recordingImplementation.pendingIdleRetries.removeAll()
+            recordingImplementation.shouldAcceptExecute = true
+            var deliveredTo: [String] = []
+            let viewModel = RoktLayoutViewModel(
+                identifier: "OrderComplete",
+                location: "Location1",
+                config: nil,
+                placementOptions: nil,
+                onRoktEvent: { _ in deliveredTo.append("A") }
+            )
+            var isTriggered = false
+            // Mount-scoped: prepares on appear while untriggered, capturing callback A.
+            viewModel.handleAppear(isTriggered: { isTriggered }, prepareAttributes: { $0(["attempt": "cached"]) })
+            XCTAssertTrue(recordingImplementation.executions.isEmpty)
+
+            let newHandler: ((RoktEvent) -> Void)? = replacement.map { name in { _ in deliveredTo.append(name) } }
+            viewModel.updateEventHandler(newHandler)
+
+            // The cached attempt lands while the SDK is busy, then retries once idle.
+            recordingImplementation.shouldAcceptExecute = false
+            isTriggered = true
+            viewModel.handleTriggerChange(true, isTriggeredProvider: { isTriggered }, prepareAttributes: nil)
+            XCTAssertEqual(recordingImplementation.executions.count, 1)
+            recordingImplementation.shouldAcceptExecute = true
+            recordingImplementation.drainIdleRetries()
+            XCTAssertEqual(recordingImplementation.executions.count, 2)
+
+            for execution in recordingImplementation.executions {
+                XCTAssertEqual(execution.hasEventHandler, replacement != nil)
+                execution.eventHandler?(RoktEvent.PlacementReady(identifier: nil))
+            }
+            XCTAssertEqual(deliveredTo, replacement.map { [$0, $0] } ?? [])
+        }
+    }
+
+    func test_deferredPreparation_mountScopedTokenChangeWhileUntriggeredWaitsForRisingEdge() throws {
+        let viewModel = RoktLayoutViewModel(
+            identifier: "OrderComplete",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        var isTriggered = false
+        var prepareCalls = 0
+        viewModel.handleAppear(isTriggered: { isTriggered }, prepareAttributes: { completion in
+            prepareCalls += 1
+            completion(["attempt": "mount"])
+        }, invalidationToken: "v1")
+        XCTAssertEqual(prepareCalls, 1)
+
+        viewModel.handleInvalidationTokenChange("v2", isTriggeredProvider: { isTriggered }, prepareAttributes: { _ in
+            XCTFail("Token change while untriggered should not prepare")
+        })
+        XCTAssertTrue(recordingImplementation.executions.isEmpty)
+
+        isTriggered = true
+        viewModel.handleTriggerChange(true, isTriggeredProvider: { isTriggered }, prepareAttributes: { completion in
+            prepareCalls += 1
+            completion(["attempt": "after-token"])
+        }, invalidationToken: "v2")
+        XCTAssertEqual(prepareCalls, 2)
+        XCTAssertEqual(recordingImplementation.executions.last?.attributes, ["attempt": "after-token"])
+    }
+
+    func test_deferredPreparation_tokenFirstSimultaneousChangePreparesOnce() throws {
+        let viewModel = RoktLayoutViewModel(
+            identifier: "OrderComplete",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        var isTriggered = false
+        viewModel.handleAppear(
+            isTriggered: { isTriggered },
+            prepareAttributes: { $0(["attempt": "mount"]) },
+            invalidationToken: "v1"
+        )
+
+        var prepareCalls = 0
+        var pendingCompletion: (([String: String]?) -> Void)?
+        let preparer: (@escaping ([String: String]?) -> Void) -> Void = { completion in
+            prepareCalls += 1
+            pendingCompletion = completion
+        }
+        isTriggered = true
+        viewModel.handleInvalidationTokenChange("v2", isTriggeredProvider: { isTriggered }, prepareAttributes: preparer)
+        viewModel.handleTriggerChange(
+            true,
+            isTriggeredProvider: { isTriggered },
+            prepareAttributes: preparer,
+            invalidationToken: "v2"
+        )
+        XCTAssertEqual(prepareCalls, 1)
+        XCTAssertTrue(recordingImplementation.executions.isEmpty)
+
+        try XCTUnwrap(pendingCompletion)(["attempt": "token-first"])
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+        XCTAssertEqual(recordingImplementation.executions.first?.attributes, ["attempt": "token-first"])
+    }
+
+    func test_deferredPreparation_constantBindingReShowWithTokenChangeExecutesFreshAttributes() throws {
+        final class ConstantTriggerController: ObservableObject {
+            @Published var sdkTriggered = true
+            @Published var attempt = 1
+            @Published var token = 0
+        }
+
+        struct ConstantMountedHostView: View {
+            @ObservedObject var controller: ConstantTriggerController
+            let onTriggerRendered: (Bool) -> Void
+            let onPrepare: (Int, @escaping ([String: String]?) -> Void) -> Void
+
+            var body: some View {
+                let currentAttempt = controller.attempt
+                RoktLayout(
+                    sdkTriggered: .constant(controller.sdkTriggered),
+                    identifier: "OrderComplete",
+                    location: "Location1",
+                    deferredAttributes: RoktLayoutDeferredAttributes(
+                        invalidationToken: controller.token
+                    ) { completion in
+                        onPrepare(currentAttempt, completion)
+                    }
+                )
+                .onChange(of: controller.sdkTriggered) { onTriggerRendered($0) }
+            }
+        }
+
+        var executionExpectation = expectation(description: "First execution")
+        recordingImplementation.onExecute = { executionExpectation.fulfill() }
+        var triggerRendered: XCTestExpectation?
+        let controller = ConstantTriggerController()
+        let rootView = ConstantMountedHostView(
+            controller: controller,
+            onTriggerRendered: { isTriggered in
+                if !isTriggered { triggerRendered?.fulfill() }
+            },
+            onPrepare: { attempt, completion in
+                completion(["attempt": "\(attempt)"])
+            }
+        )
+        let host = UIHostingController(rootView: rootView)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        activeWindow = window
+
+        wait(for: [executionExpectation], timeout: 5.0)
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+        let firstExecution = try XCTUnwrap(recordingImplementation.executions.first)
+        XCTAssertEqual(firstExecution.attributes, ["attempt": "1"])
+
+        let falseRendered = expectation(description: "Falling edge rendered")
+        triggerRendered = falseRendered
+        controller.sdkTriggered = false
+        wait(for: [falseRendered], timeout: 5.0)
+        triggerRendered = nil
+
+        executionExpectation = expectation(description: "Second execution")
+        controller.attempt = 2
+        controller.token = 1
+        controller.sdkTriggered = true
+        wait(for: [executionExpectation], timeout: 5.0)
+
+        XCTAssertEqual(recordingImplementation.executions.count, 2)
+        let secondExecution = try XCTUnwrap(recordingImplementation.executions.last)
+        XCTAssertEqual(secondExecution.attributes, ["attempt": "2"])
     }
 }
 
