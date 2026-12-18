@@ -6,19 +6,22 @@ internal struct TxnEventsClient {
     let sdkVersion: String
     let deviceHeaders: [String: String]
     let httpClient: HTTPClientAdapter
+    let requestTimeout: TimeInterval?
 
     init(
         baseURL: URL,
         accountId: String,
         sdkVersion: String,
         deviceHeaders: [String: String] = [:],
-        httpClient: HTTPClientAdapter = RoktHTTPClient()
+        httpClient: HTTPClientAdapter = RoktHTTPClient(),
+        requestTimeout: TimeInterval? = nil
     ) {
         self.baseURL = baseURL
         self.accountId = accountId
         self.sdkVersion = sdkVersion
         self.deviceHeaders = deviceHeaders
         self.httpClient = httpClient
+        self.requestTimeout = requestTimeout
     }
 
     func recordEvents(events: [TxnEvent], authToken: String?) async throws -> (Data?, HTTPURLResponse?) {
@@ -49,7 +52,7 @@ internal struct TxnEventsClient {
                 parameterArray: nil,
                 headers: headers,
                 onRequestStart: nil,
-                requestTimeout: nil,
+                requestTimeout: requestTimeout,
                 completionQueue: .main,
                 completionHandler: { result in
                     if let error = result.responseError {

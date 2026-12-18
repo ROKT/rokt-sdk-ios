@@ -528,6 +528,51 @@ final class TestTxnSessionManager: XCTestCase {
         XCTAssertEqual(header, "Bearer jwt-a2")
     }
 
+    func test_seedPersistedSession_persistsSessionAndBumpsEpoch() async {
+        let store = InMemoryStore()
+        TxnSessionManager.seedPersistedSession(
+            roktTagId: "tag-1",
+            sessionId: "seeded-sid",
+            sessionToken: token("seeded-jwt", expiresInSeconds: 1800),
+            store: store,
+            now: now
+        )
+
+        XCTAssertEqual(store.string(forKey: TxnSessionStoreKeys.epoch), "1")
+        let restored = persistentManager(tagId: "tag-1", store: store)
+        let sessionId = await restored.currentSessionId
+        let header = await restored.authorizationHeader
+        XCTAssertEqual(sessionId, "seeded-sid")
+        XCTAssertEqual(header, "Bearer seeded-jwt")
+    }
+
+    /// A late response from a manager built before `seedPersistedSession` must not overwrite
+    /// or clear the handed-off session.
+    func test_seedPersistedSession_fencesInFlightWriterFromEarlierEpoch() async {
+        let store = InMemoryStore()
+        let inFlight = persistentManager(tagId: "tag-1", store: store)
+        await inFlight.update(sessionId: "old-sid", sessionToken: token("old-jwt", expiresInSeconds: 1800))
+
+        TxnSessionManager.seedPersistedSession(
+            roktTagId: "tag-1",
+            sessionId: "handoff-sid",
+            sessionToken: token("handoff-jwt", expiresInSeconds: 1800),
+            store: store,
+            now: now
+        )
+
+        // Late writes and clears from the earlier manager are fenced by the bumped epoch.
+        await inFlight.update(sessionId: "late-sid", sessionToken: token("late-jwt", expiresInSeconds: 1800))
+        await inFlight.update(sessionToken: token("late-refresh-jwt", expiresInSeconds: 1800))
+        await inFlight.clear()
+
+        let restored = persistentManager(tagId: "tag-1", store: store)
+        let sessionId = await restored.currentSessionId
+        let header = await restored.authorizationHeader
+        XCTAssertEqual(sessionId, "handoff-sid")
+        XCTAssertEqual(header, "Bearer handoff-jwt")
+    }
+
     // MARK: - Cart JWT retention
 
     private static let testJWTHeader = "eyJhbGciOiJFUzI1NiJ9"

@@ -103,7 +103,7 @@ class RoktInternalImplementation {
     private var _privacyControl: RoktPrivacyControl?
     private var hasExecutedInSession = false
     private let privacyControlLock = NSLock()
-    var privacyControl: RoktPrivacyControl? {
+    var privacyControl: RoktPrivacyControl? { // periphery:ignore - read by tests
         privacyControlLock.withLock { _privacyControl }
     }
     // Public-API logs that arrive before init (setCustomBaseURL / setFrameworkType). Held until init
@@ -1692,15 +1692,21 @@ class RoktInternalImplementation {
                 )
                 continue
             }
-            replayBatch(events: batch.events, sessionId: sessionId)
+            guard batch.tagId == roktTagId else {
+                // Predates tag-id binding or belongs to a different account after a switch.
+                RoktLogger.shared.debug(
+                    "Dropping \(batch.events.count) pending event(s) not bound to the active account"
+                )
+                continue
+            }
+            replayBatch(events: batch.events, sessionId: sessionId, tagId: roktTagId)
         }
     }
 
     /// Replays one bound batch. Split out so tests can observe which session each batch is
     /// replayed against without standing up the network stack.
-    func replayBatch(events: [TxnEvent], sessionId: String) {
-        guard let roktTagId else { return }
-        let service = makeTxnEventServiceOverride?(roktTagId) ?? defaultTxnEventService(roktTagId: roktTagId)
+    func replayBatch(events: [TxnEvent], sessionId: String, tagId: String) {
+        let service = makeTxnEventServiceOverride?(tagId) ?? defaultTxnEventService(roktTagId: tagId)
         Task { try? await service.replay(events: events, sessionId: sessionId) }
     }
 
@@ -1890,7 +1896,8 @@ class RoktInternalImplementation {
                             selectionId: selectionId,
                             viewName: viewName,
                             attributes: cacheAttributes,
-                            cacheGeneration: cachedExperience.generation
+                            cacheGeneration: cachedExperience.generation,
+                            privacyControl: requestPrivacyControl
                         ) else {
                             self.conclude(withFailure: true, executeId: selectionId)
                             return
@@ -1955,7 +1962,8 @@ class RoktInternalImplementation {
                                 selectionId: selectionId,
                                 viewName: viewName,
                                 attributes: attributesForPluginStates,
-                                cacheGeneration: cacheGeneration
+                                cacheGeneration: cacheGeneration,
+                                privacyControl: requestPrivacyControl
                             ) else {
                                 self.conclude(withFailure: true, executeId: selectionId)
                                 return
@@ -2032,7 +2040,8 @@ class RoktInternalImplementation {
                                          selectionId: String,
                                          viewName: String? = nil,
                                          attributes: [String: String],
-                                         cacheGeneration: String? = nil) -> LayoutPageExecutePayload? {
+                                         cacheGeneration: String? = nil,
+                                         privacyControl: RoktPrivacyControl? = nil) -> LayoutPageExecutePayload? {
         guard let pageData = page.data(using: .utf8) else {
             return nil
         }
@@ -2066,10 +2075,11 @@ class RoktInternalImplementation {
         )
 
         if let cacheGeneration {
-            // For cached experiences, use effectiveCacheAttributes for consistency across response and view states
+            // Use the request's privacy-control snapshot so mid-request flag changes cannot
+            // shift the view-state cache key away from the key used for the response.
             let cacheAttributes = effectiveCacheAttributes(
                 for: attributes,
-                privacyControl: self.privacyControl
+                privacyControl: privacyControl
             )
             let experiencesViewState = ExperienceCacheManager.getCachedExperiencesViewState(
                 viewName: viewName, attributes: cacheAttributes, generation: cacheGeneration

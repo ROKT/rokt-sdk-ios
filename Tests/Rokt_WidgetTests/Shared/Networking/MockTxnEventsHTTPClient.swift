@@ -16,8 +16,12 @@ final class MockTxnEventsHTTPClient: HTTPClientAdapter {
     private(set) var capturedEventCounts: [Int] = []
     // Full request bodies, so tests can assert on per-event fields such as `session_id`.
     private(set) var capturedBodies: [RoktHTTPParameters] = []
+    private(set) var capturedRequestTimeouts: [TimeInterval?] = []
+    private(set) var updateTimeoutCallCount = 0
 
-    func updateTimeout(timeout: Double) {}
+    func updateTimeout(timeout: Double) {
+        updateTimeoutCallCount += 1
+    }
 
     @discardableResult
     func startRequestWith(
@@ -34,6 +38,7 @@ final class MockTxnEventsHTTPClient: HTTPClientAdapter {
         capturedHeaders.append(headers ?? [:])
         capturedEventCounts.append((parameters?["events"] as? [Any])?.count ?? 0)
         capturedBodies.append(parameters ?? [:])
+        capturedRequestTimeouts.append(requestTimeout)
         let response = results.isEmpty
             ? .success(status: 202, data: Data(#"{ "event_ids": ["event-1"] }"#.utf8))
             : results[min(callCount, results.count - 1)]

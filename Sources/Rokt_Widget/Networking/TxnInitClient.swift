@@ -6,19 +6,22 @@ internal struct TxnInitClient {
     let sdkVersion: String
     let httpClient: HTTPClientAdapter
     let deviceHeaders: [String: String]
+    let requestTimeout: TimeInterval?
 
     init(
         baseURL: URL,
         accountId: String,
         sdkVersion: String,
         httpClient: HTTPClientAdapter = RoktHTTPClient(),
-        deviceHeaders: [String: String] = [:]
+        deviceHeaders: [String: String] = [:],
+        requestTimeout: TimeInterval? = nil
     ) {
         self.baseURL = baseURL
         self.accountId = accountId
         self.sdkVersion = sdkVersion
         self.httpClient = httpClient
         self.deviceHeaders = deviceHeaders
+        self.requestTimeout = requestTimeout
     }
 
     /// Fetches init config (headers only, no session in the response).
@@ -48,7 +51,7 @@ internal struct TxnInitClient {
                 parameterArray: nil,
                 headers: headers,
                 onRequestStart: nil,
-                requestTimeout: nil,
+                requestTimeout: requestTimeout,
                 completionQueue: .main,
                 completionHandler: { result in
                     if let error = result.responseError {

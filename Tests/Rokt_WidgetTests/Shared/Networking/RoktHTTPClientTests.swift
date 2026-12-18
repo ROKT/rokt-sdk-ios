@@ -58,6 +58,63 @@ final class RoktHTTPClientTests: XCTestCase {
         }
     }
 
+    func test_startRequestWithCustomTimeout_usesSessionWithMatchingResourceTimeoutAndReusesIt() {
+        RoktHTTPUrlProtocolStub.stub(data: anyData(), response: anyHTTPURLResponse(), error: nil)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RoktHTTPUrlProtocolStub.self]
+        var createdTimeouts: [(request: TimeInterval, resource: TimeInterval)] = []
+        let sut = RoktHTTPClient(sessionConfiguration: configuration) { config in
+            createdTimeouts.append((config.timeoutIntervalForRequest, config.timeoutIntervalForResource))
+            return URLSession(configuration: config)
+        }
+
+        sut.updateTimeout(timeout: 9)
+        let sharedSession = sut.session
+        createdTimeouts.removeAll()
+
+        let exp = expectation(description: "all requests complete")
+        exp.expectedFulfillmentCount = 4
+        sut.startRequestWith(urlAddress: anyURLString(), method: .get, requestTimeout: 30) { _ in exp.fulfill() }
+        sut.startRequestWith(urlAddress: anyURLString(), method: .get, requestTimeout: 30) { _ in exp.fulfill() }
+        sut.startRequestWith(urlAddress: anyURLString(), method: .get, requestTimeout: 7) { _ in exp.fulfill() }
+        sut.startRequestWith(urlAddress: anyURLString(), method: .get, requestTimeout: -1) { _ in exp.fulfill() }
+        wait(for: [exp], timeout: 5.0)
+
+        XCTAssertTrue(sut.session === sharedSession)
+        XCTAssertEqual(sut.session.configuration.timeoutIntervalForRequest, 9, accuracy: 0.1)
+        XCTAssertEqual(sut.session.configuration.timeoutIntervalForResource, 9, accuracy: 0.1)
+        XCTAssertEqual(createdTimeouts.count, 2)
+        XCTAssertEqual(createdTimeouts[0].request, 30, accuracy: 0.1)
+        XCTAssertEqual(createdTimeouts[0].resource, 30, accuracy: 0.1)
+        XCTAssertEqual(createdTimeouts[1].request, 7, accuracy: 0.1)
+        XCTAssertEqual(createdTimeouts[1].resource, 7, accuracy: 0.1)
+    }
+
+    func test_startRequestWithCustomTimeout_invalidatesCustomSessionOnTeardown() {
+        RoktHTTPUrlProtocolStub.stub(data: anyData(), response: anyHTTPURLResponse(), error: nil)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RoktHTTPUrlProtocolStub.self]
+        let sharedClosed = expectation(description: "shared session invalidated")
+        let customClosed = expectation(description: "custom timeout session invalidated")
+        var sut: RoktHTTPClient? = RoktHTTPClient(sessionConfiguration: configuration) { config in
+            let invalidated = config.timeoutIntervalForResource == 30 ? customClosed : sharedClosed
+            return URLSession(
+                configuration: config,
+                delegate: SessionInvalidationObserver(invalidated: invalidated),
+                delegateQueue: nil
+            )
+        }
+
+        let completed = expectation(description: "request completed")
+        sut?.startRequestWith(urlAddress: anyURLString(), method: .get, requestTimeout: 30) { _ in
+            completed.fulfill()
+        }
+        wait(for: [completed], timeout: 5.0)
+
+        sut = nil
+        wait(for: [sharedClosed, customClosed], timeout: 5.0)
+    }
+
     func test_updateTimeout_drainsReplacedSessionAndClosesFinalSessionOnTeardown() throws {
         RoktHTTPUrlProtocolStub.stopInterceptingRequests()
         let originalTimeout: TimeInterval = 30

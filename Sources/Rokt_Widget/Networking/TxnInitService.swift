@@ -43,14 +43,13 @@ internal struct TxnInitService {
             throw TxnInitError.invalidBaseURL
         }
 
-        httpClient.updateTimeout(timeout: requestTimeout)
-
         let client = TxnInitClient(
             baseURL: baseURL,
             accountId: accountId,
             sdkVersion: sdkVersion,
             httpClient: httpClient,
-            deviceHeaders: deviceHeaders
+            deviceHeaders: deviceHeaders,
+            requestTimeout: requestTimeout
         )
 
         // One request. Trying again, with growing waits, is the init scheduler's job.

@@ -131,6 +131,48 @@ class TestEventQueue: XCTestCase {
         XCTAssertEqual(deliveredCount, 1)
     }
 
+    func test_call_fromBackgroundThreadWithoutRunLoop_deliversAfterDebounce() {
+        let delivered = expectation(description: "background call delivered")
+
+        DispatchQueue.global(qos: .utility).async {
+            EventQueue.call(event: self.getSampleEvent()) { events in
+                XCTAssertEqual(events.count, 1)
+                delivered.fulfill()
+            }
+        }
+
+        wait(for: [delivered], timeout: 1)
+    }
+
+    func test_concurrentCalls_serializeEventsWithoutLoss() {
+        let totalEvents = 20
+        let countLock = NSLock()
+        var receivedCount = 0
+        let allDelivered = expectation(description: "all concurrent events delivered")
+        let enqueueGroup = DispatchGroup()
+        let concurrentQueue = DispatchQueue(label: "com.rokt.test.eventqueue.concurrent", attributes: .concurrent)
+
+        for _ in 0..<totalEvents {
+            enqueueGroup.enter()
+            concurrentQueue.async {
+                EventQueue.call(event: self.getSampleEvent()) { events in
+                    countLock.lock()
+                    receivedCount += events.count
+                    let done = receivedCount == totalEvents
+                    countLock.unlock()
+                    if done {
+                        allDelivered.fulfill()
+                    }
+                }
+                enqueueGroup.leave()
+            }
+        }
+
+        XCTAssertEqual(enqueueGroup.wait(timeout: .now() + 2), .success)
+        wait(for: [allDelivered], timeout: 2)
+        XCTAssertEqual(receivedCount, totalEvents)
+    }
+
     private func getSampleEvent() -> EventRequest {
         return EventRequest(sessionId: "", eventType: .SignalLoadStart, parentGuid: "", jwtToken: "jwt")
     }

@@ -141,8 +141,8 @@ final class TestClearSession: XCTestCase {
 
     func test_replayPendingTxnEvents_replaysEachBatchAgainstItsOwnSession() {
         let store = StubPendingStore(batches: [
-            TxnPendingEventBatch(events: [event("a")], persistedAtMs: 0, sessionId: "session-a"),
-            TxnPendingEventBatch(events: [event("b")], persistedAtMs: 0, sessionId: "session-b")
+            TxnPendingEventBatch(events: [event("a")], persistedAtMs: 0, sessionId: "session-a", tagId: "tag-1"),
+            TxnPendingEventBatch(events: [event("b")], persistedAtMs: 0, sessionId: "session-b", tagId: "tag-1")
         ])
         let spy = replayCapturingImplementation(store: store)
 
@@ -154,14 +154,28 @@ final class TestClearSession: XCTestCase {
     /// Unbound batches cannot be attributed safely, so they are dropped rather than replayed.
     func test_replayPendingTxnEvents_dropsBatchesWithNoSessionBinding() {
         let store = StubPendingStore(batches: [
-            TxnPendingEventBatch(events: [event("legacy")], persistedAtMs: 0, sessionId: nil),
-            TxnPendingEventBatch(events: [event("bound")], persistedAtMs: 0, sessionId: "session-a")
+            TxnPendingEventBatch(events: [event("legacy")], persistedAtMs: 0, sessionId: nil, tagId: "tag-1"),
+            TxnPendingEventBatch(events: [event("bound")], persistedAtMs: 0, sessionId: "session-a", tagId: "tag-1")
         ])
         let spy = replayCapturingImplementation(store: store)
 
         spy.replayPendingTxnEvents()
 
         XCTAssertEqual(spy.replayedSessionIds, ["session-a"])
+    }
+
+    /// Batches bound to a different account (or legacy batches with no tag binding) must not replay.
+    func test_replayPendingTxnEvents_dropsBatchesNotBoundToActiveTagId() {
+        let store = StubPendingStore(batches: [
+            TxnPendingEventBatch(events: [event("other")], persistedAtMs: 0, sessionId: "session-other", tagId: "tag-other"),
+            TxnPendingEventBatch(events: [event("legacy")], persistedAtMs: 0, sessionId: "session-legacy", tagId: nil),
+            TxnPendingEventBatch(events: [event("active")], persistedAtMs: 0, sessionId: "session-active", tagId: "tag-1")
+        ])
+        let spy = replayCapturingImplementation(store: store)
+
+        spy.replayPendingTxnEvents()
+
+        XCTAssertEqual(spy.replayedSessionIds, ["session-active"])
     }
 
     // MARK: - Tag change on initWith
@@ -171,7 +185,7 @@ final class TestClearSession: XCTestCase {
         let (spy, pendingStore) = initCapturingImplementation()
         spy.initWith(roktTagId: "tag-a", mParticleKitDetails: nil)
         waitUntil { spy.isInitialized }
-        pendingStore.persist(events: [event("a")], sessionId: "session-a")
+        pendingStore.persist(events: [event("a")], sessionId: "session-a", tagId: "tag-a")
         cacheExperience(viewName: "view-a")
 
         spy.initWith(roktTagId: "tag-b", mParticleKitDetails: nil)
@@ -182,11 +196,26 @@ final class TestClearSession: XCTestCase {
         XCTAssertEqual(spy.replayedSessionIds, [], "the previous account's events must not replay under the new one")
     }
 
+    func test_initWith_newTag_dropsLatePersistedBatchFromPreviousAccount() {
+        let (spy, pendingStore) = initCapturingImplementation()
+        spy.initWith(roktTagId: "tag-a", mParticleKitDetails: nil)
+        waitUntil { spy.isInitialized }
+
+        spy.initWith(roktTagId: "tag-b", mParticleKitDetails: nil)
+        waitUntil { spy.isInitialized }
+
+        // Simulate an in-flight tag-a send failing and persisting after the switch drained the store.
+        pendingStore.persist(events: [event("late-a")], sessionId: "session-a", tagId: "tag-a")
+        spy.replayPendingTxnEvents()
+
+        XCTAssertEqual(spy.replayedSessionIds, [])
+    }
+
     func test_initWith_sameTag_stillReplaysPendingEvents() {
         let (spy, pendingStore) = initCapturingImplementation()
         spy.initWith(roktTagId: "tag-a", mParticleKitDetails: nil)
         waitUntil { spy.isInitialized }
-        pendingStore.persist(events: [event("a")], sessionId: "session-a")
+        pendingStore.persist(events: [event("a")], sessionId: "session-a", tagId: "tag-a")
 
         spy.initWith(roktTagId: "tag-a", mParticleKitDetails: nil)
 
@@ -257,7 +286,7 @@ final class TestClearSession: XCTestCase {
     private final class ReplayCapturingImplementation: RoktInternalImplementation {
         private(set) var replayedSessionIds: [String] = []
 
-        override func replayBatch(events: [TxnEvent], sessionId: String) {
+        override func replayBatch(events: [TxnEvent], sessionId: String, tagId: String) {
             replayedSessionIds.append(sessionId)
         }
     }
@@ -266,7 +295,7 @@ final class TestClearSession: XCTestCase {
         private var batches: [TxnPendingEventBatch]
         init(batches: [TxnPendingEventBatch]) { self.batches = batches }
 
-        func persist(events: [TxnEvent], sessionId: String?) {}
+        func persist(events: [TxnEvent], sessionId: String?, tagId: String?) {}
 
         func drainValid() -> [TxnPendingEventBatch] {
             defer { batches = [] }

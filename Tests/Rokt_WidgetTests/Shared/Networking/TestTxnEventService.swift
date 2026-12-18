@@ -104,7 +104,7 @@ final class TestTxnEventService: XCTestCase {
         XCTAssertEqual(header, "Bearer live-jwt", "A replay 401 must not drop the live session")
     }
 
-    /// A live send that fails records the session it belongs to, so the eventual replay is bound.
+    /// A live send that fails records the session and account tag it belongs to, so the eventual replay is bound.
     func test_send_failure_persistsBatchBoundToCurrentSession() async {
         await storeValidToken()
         let store = SpyTxnPendingEventStore()
@@ -113,6 +113,55 @@ final class TestTxnEventService: XCTestCase {
         try? await makeService(pendingStore: store).send(events: sampleEvents())
 
         XCTAssertEqual(store.persistedSessionIds, ["session-1"])
+        XCTAssertEqual(store.persistedTagIds, ["account-1"])
+    }
+
+    func test_send_multiChunkRecoverableFailure_persistsFailedAndLaterChunksInOrder() async {
+        await storeValidToken()
+        let store = SpyTxnPendingEventStore()
+        // First chunk (25 events) succeeds; second chunk (25 events) exhausts retries on 503.
+        httpClient.results = [.success(status: 202, data: rotatedResponse()), .status(503)]
+
+        do {
+            try await makeService(maxRetries: 1, pendingStore: store).send(events: events(60))
+            XCTFail("Expected send to fail on second chunk")
+        } catch let error as TxnEventService.TxnEventError {
+            XCTAssertEqual(error, .unexpectedStatusCode(503))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        // Chunk 1 was delivered; chunks 2 (25) and 3 (10) must be persisted together in order.
+        XCTAssertEqual(store.persistedBatches.map(\.count), [35])
+        XCTAssertEqual(store.persistedBatches.first?.first?.instanceId, "instance-25")
+        XCTAssertEqual(store.persistedBatches.first?.last?.instanceId, "instance-59")
+        XCTAssertEqual(store.persistedSessionIds, ["session-1"])
+        XCTAssertEqual(store.persistedTagIds, ["account-1"])
+    }
+
+    func test_send_multiChunkNonRetryableFailure_doesNotPersistRemainingChunks() async {
+        let store = SpyTxnPendingEventStore()
+        httpClient.results = [.status(400)]
+
+        do {
+            try await makeService(pendingStore: store).send(events: events(60))
+            XCTFail("Expected send to fail on first chunk")
+        } catch let error as TxnEventService.TxnEventError {
+            XCTAssertEqual(error, .unexpectedStatusCode(400))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        XCTAssertTrue(store.persistedBatches.isEmpty)
+    }
+
+    func test_send_passesPerRequestTimeoutWithoutMutatingSharedSession() async throws {
+        httpClient.results = [.success(status: 202, data: rotatedResponse())]
+
+        try await makeService().send(events: sampleEvents())
+
+        XCTAssertEqual(httpClient.capturedRequestTimeouts, [7])
+        XCTAssertEqual(httpClient.updateTimeoutCallCount, 0)
     }
 
     /// A replay that fails again must keep its original binding rather than degrade to unbound.
@@ -494,11 +543,13 @@ final class TestTxnEventService: XCTestCase {
 private final class SpyTxnPendingEventStore: TxnPendingEventStoring {
     private(set) var persistedBatches: [[TxnEvent]] = []
     private(set) var persistedSessionIds: [String?] = []
+    private(set) var persistedTagIds: [String?] = []
     var batchesToDrain: [TxnPendingEventBatch] = []
 
-    func persist(events: [TxnEvent], sessionId: String?) {
+    func persist(events: [TxnEvent], sessionId: String?, tagId: String?) {
         persistedBatches.append(events)
         persistedSessionIds.append(sessionId)
+        persistedTagIds.append(tagId)
     }
 
     func drainValid() -> [TxnPendingEventBatch] {

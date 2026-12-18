@@ -7,15 +7,25 @@ internal struct TxnPendingEventBatch: Codable, Equatable {
     /// The session these events were generated in. Optional only so batches written by an earlier
     /// SDK version still decode; those are dropped on replay rather than misattributed.
     let sessionId: String?
+    /// The account tag id these events were generated under. Optional so batches written by an
+    /// earlier SDK version still decode; missing or mismatching tag ids are dropped on replay.
+    let tagId: String?
+
+    init(events: [TxnEvent], persistedAtMs: Int64, sessionId: String?, tagId: String? = nil) {
+        self.events = events
+        self.persistedAtMs = persistedAtMs
+        self.sessionId = sessionId
+        self.tagId = tagId
+    }
 }
 
 /// Persists unsent event batches so they survive a process restart and can be replayed on the
 /// next init. Mirrors the web SDK's `RoktTransactionsPendingEvents` store: at most 10 batches,
 /// each with a 30-minute TTL.
 internal protocol TxnPendingEventStoring {
-    /// Persists a batch that failed to send, bound to the session that produced it.
+    /// Persists a batch that failed to send, bound to the session and account tag id that produced it.
     /// No-op once the store is full (newest dropped).
-    func persist(events: [TxnEvent], sessionId: String?)
+    func persist(events: [TxnEvent], sessionId: String?, tagId: String?)
     /// Returns the non-expired batches and clears the store. The caller re-persists any that fail again.
     func drainValid() -> [TxnPendingEventBatch]
 }
@@ -43,7 +53,7 @@ internal final class TxnPendingEventStore: TxnPendingEventStoring {
             .appendingPathComponent("txn_pending_events.json")
     }
 
-    func persist(events: [TxnEvent], sessionId: String?) {
+    func persist(events: [TxnEvent], sessionId: String?, tagId: String? = nil) {
         guard let fileURL, !events.isEmpty else { return }
         let now = clock()
         queue.sync {
@@ -51,7 +61,9 @@ internal final class TxnPendingEventStore: TxnPendingEventStoring {
             var batches = load(from: fileURL).filter { now - $0.persistedAtMs <= Self.ttlMs }
             // Match web semantics: when full, drop the newest rather than evicting an older batch.
             guard batches.count < Self.maxBatches else { return }
-            batches.append(TxnPendingEventBatch(events: events, persistedAtMs: now, sessionId: sessionId))
+            batches.append(
+                TxnPendingEventBatch(events: events, persistedAtMs: now, sessionId: sessionId, tagId: tagId)
+            )
             save(batches, to: fileURL)
         }
     }

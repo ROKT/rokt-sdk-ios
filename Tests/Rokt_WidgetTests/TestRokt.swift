@@ -208,7 +208,89 @@ class TestRokt: XCTestCase {
         RoktAPIHelperSpy.reset()
     }
 
+    func testProcessLayoutPageExecutePayload_usesRequestPrivacySnapshotNotLiveFlags() throws {
+        let impl = RoktInternalImplementation()
+        let response = """
+            {
+              "session_id": "test-session-id",
+              "session_token": { "token": "test-token", "expires_at": 32503680000000 },
+              "page_instance_guid": "test-guid",
+              "page_context": { "page_id": "checkout", "token": "test-token" },
+              "plugins": [
+                { "plugin": { "id": "plugin-1", "config": {
+                  "token": "plugin-token",
+                  "outer_layout_schema": "{\\"layout\\":{\\"type\\":\\"Column\\",\\"node\\":{\\"children\\":[]}}}",
+                  "slots": []
+                } } }
+              ]
+            }
+            """
+
+        // Case 1: request started with nil privacyControl, then live flags changed mid-request.
+        impl.setPrivacyControl(RoktPrivacyControl(noFunctional: true))
+        let payloadWithNilSnapshot = impl.processLayoutPageExecutePayload(
+            response,
+            selectionId: "sel-1",
+            viewName: "checkout",
+            attributes: ["k": "v"],
+            cacheGeneration: "gen-1",
+            privacyControl: nil
+        )
+        let nilSnapshotAttrs = try XCTUnwrap(
+            payloadWithNilSnapshot?.cacheProperties?.experienceCacheAttributes
+        )
+        XCTAssertEqual(nilSnapshotAttrs["k"], "v")
+        XCTAssertNil(nilSnapshotAttrs[RoktAPIHelper.noFunctionalKey])
+
+        // Case 2: request started with noFunctional=true, then live flags were cleared mid-request.
+        impl.setPrivacyControl(RoktPrivacyControl(noFunctional: false))
+        let payloadWithFlagSnapshot = impl.processLayoutPageExecutePayload(
+            response,
+            selectionId: "sel-2",
+            viewName: "checkout",
+            attributes: ["k": "v"],
+            cacheGeneration: "gen-2",
+            privacyControl: RoktPrivacyControl(noFunctional: true)
+        )
+        let flagSnapshotAttrs = try XCTUnwrap(
+            payloadWithFlagSnapshot?.cacheProperties?.experienceCacheAttributes
+        )
+        XCTAssertEqual(flagSnapshotAttrs[RoktAPIHelper.noFunctionalKey], "true")
+    }
+
     // MARK: - setSession Tests
+
+    func test_setSession_fencesEarlierTxnSessionManager() async {
+        let store = InMemoryTxnSessionStore()
+        let impl = RoktInternalImplementation()
+        impl.txnSessionStore = store
+        impl.roktTagId = "tag-fence"
+        let expiresAt = Int64(Date().addingTimeInterval(1800).timeIntervalSince1970 * 1000)
+
+        let earlierManager = TxnSessionManager(roktTagId: "tag-fence", store: store)
+        await earlierManager.update(
+            sessionId: "old-sid",
+            sessionToken: TxnSessionToken(token: "old-jwt", expiresAt: expiresAt)
+        )
+
+        impl.setSession(RoktSession(
+            sessionId: "handoff-sid",
+            sessionToken: "handoff-jwt",
+            expiresAtMilliseconds: expiresAt
+        ))
+
+        // Late write from earlier manager must not overwrite the handed-off session.
+        await earlierManager.update(
+            sessionId: "stale-sid",
+            sessionToken: TxnSessionToken(token: "stale-jwt", expiresAt: expiresAt)
+        )
+
+        let restored = TxnSessionManager(roktTagId: "tag-fence", store: store)
+        let sessionId = await restored.currentSessionId
+        let header = await restored.authorizationHeader
+        XCTAssertEqual(sessionId, "handoff-sid")
+        XCTAssertEqual(header, "Bearer handoff-jwt")
+    }
 
     func test_setSession_noopWhenNotInitialized() {
         let roktInternalImplementation = RoktInternalImplementation()

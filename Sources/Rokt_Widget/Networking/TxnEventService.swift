@@ -19,6 +19,7 @@ internal struct TxnEventService {
     let baseBackoff: TimeInterval
     let sleep: (TimeInterval) async throws -> Void
 
+    private let accountId: String
     private let client: TxnEventsClient?
     private let pendingStore: TxnPendingEventStoring?
 
@@ -37,6 +38,7 @@ internal struct TxnEventService {
             try await Task.sleep(nanoseconds: NetworkRetryRules.sleepNanoseconds(clamping: seconds))
         }
     ) {
+        self.accountId = accountId
         self.sessionManager = sessionManager
         self.maxRetries = maxRetries
         self.baseBackoff = baseBackoff
@@ -44,13 +46,13 @@ internal struct TxnEventService {
         self.sleep = sleep
 
         if let baseURL = URL(string: environment.gatewayBaseURL) {
-            httpClient.updateTimeout(timeout: requestTimeout)
             self.client = TxnEventsClient(
                 baseURL: baseURL,
                 accountId: accountId,
                 sdkVersion: sdkVersion,
                 deviceHeaders: deviceHeaders,
-                httpClient: httpClient
+                httpClient: httpClient,
+                requestTimeout: requestTimeout
             )
         } else {
             self.client = nil
@@ -90,7 +92,11 @@ internal struct TxnEventService {
                     } else {
                         sessionId = await sessionManager.currentSessionId
                     }
-                    pendingStore?.persist(events: batch, sessionId: sessionId)
+                    // Persist the failed chunk and all later unsent chunks as one ordered batch
+                    // so remaining events are not dropped, replay stays sequential, and the store's
+                    // per-send slot budget is unchanged.
+                    let unsentEvents = Array(events[start...])
+                    pendingStore?.persist(events: unsentEvents, sessionId: sessionId, tagId: accountId)
                 }
                 throw error
             }

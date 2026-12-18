@@ -23,12 +23,13 @@ final class TestOffersExecuteWiring: XCTestCase {
             selectionId: String,
             viewName: String? = nil,
             attributes: [String: String],
-            cacheGeneration: String? = nil
+            cacheGeneration: String? = nil,
+            privacyControl: RoktPrivacyControl? = nil
         ) -> LayoutPageExecutePayload? {
             capturedPage = page
             let payload = super.processLayoutPageExecutePayload(
                 page, selectionId: selectionId, viewName: viewName, attributes: attributes,
-                cacheGeneration: cacheGeneration
+                cacheGeneration: cacheGeneration, privacyControl: privacyControl
             )
             capturedPayload = payload
             return rendersPlacements ? payload : nil

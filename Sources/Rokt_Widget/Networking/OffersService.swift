@@ -122,8 +122,6 @@ internal struct OffersService {
             throw OffersError.invalidBaseURL
         }
 
-        httpClient.updateTimeout(timeout: requestTimeout)
-
         // One request identity and page-instance guid per placement, stable across 5xx retries.
         let pageInstanceGuid = makePageInstanceGuid()
         let requestId = makeRequestId()
@@ -202,7 +200,8 @@ internal struct OffersService {
             layoutSchemaVersion: layoutSchemaVersion,
             pageInstanceGuid: pageInstanceGuid,
             deviceHeaders: deviceHeaders,
-            httpClient: httpClient
+            httpClient: httpClient,
+            requestTimeout: requestTimeout
         )
     }
 

@@ -11,6 +11,7 @@ internal struct OffersClient {
     let pageInstanceGuid: String
     var deviceHeaders: [String: String] = [:]
     var httpClient: HTTPClientAdapter = RoktHTTPClient()
+    var requestTimeout: TimeInterval?
 
     func fetchOffers(input: OffersInput) async throws -> (Data?, HTTPURLResponse?) {
         let url = baseURL
@@ -53,7 +54,7 @@ internal struct OffersClient {
                 parameterArray: nil,
                 headers: headers,
                 onRequestStart: nil,
-                requestTimeout: nil,
+                requestTimeout: requestTimeout,
                 completionQueue: .main,
                 completionHandler: { result in
                     if let error = result.responseError {

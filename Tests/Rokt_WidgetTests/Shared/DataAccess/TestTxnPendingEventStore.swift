@@ -30,12 +30,38 @@ final class TestTxnPendingEventStore: XCTestCase {
 
     func test_persist_thenDrain_returnsBatch() {
         let store = makeStore()
-        store.persist(events: batch("a"), sessionId: "session-1")
+        store.persist(events: batch("a"), sessionId: "session-1", tagId: "tag-1")
 
         let drained = store.drainValid()
 
         XCTAssertEqual(drained.count, 1)
         XCTAssertEqual(drained.first?.events.first?.instanceId, "a")
+        XCTAssertEqual(drained.first?.tagId, "tag-1")
+    }
+
+    func test_decode_legacyBatchWithoutTagId_decodesWithNilTagId() throws {
+        let legacyJSON = """
+        [
+          {
+            "events": [
+              {
+                "event_type": "impression",
+                "instance_id": "legacy-1",
+                "timestamp": 1700000000000
+              }
+            ],
+            "persistedAtMs": 1700000000000,
+            "sessionId": "session-legacy"
+          }
+        ]
+        """
+        try Data(legacyJSON.utf8).write(to: fileURL)
+
+        let drained = makeStore().drainValid()
+
+        XCTAssertEqual(drained.count, 1)
+        XCTAssertEqual(drained.first?.sessionId, "session-legacy")
+        XCTAssertNil(drained.first?.tagId)
     }
 
     func test_drain_clearsStore() {

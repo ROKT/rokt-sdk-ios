@@ -117,7 +117,8 @@ final class TestTxnInitService: XCTestCase {
 
         _ = try await makeService().initSession()
 
-        XCTAssertEqual(httpClient.timeout, 10)
+        XCTAssertEqual(httpClient.requestTimeout, 10)
+        XCTAssertEqual(httpClient.updateTimeoutCallCount, 0)
     }
 
     func test_initSession_nonRetryableStatus_doesNotRetry() async {
@@ -183,10 +184,11 @@ private final class MockTxnHTTPClient: HTTPClientAdapter {
     var results: [Response] = []
     private(set) var callCount = 0
     private(set) var capturedHeaders: [RoktHTTPHeaders] = []
-    private(set) var timeout: Double?
+    private(set) var requestTimeout: TimeInterval?
+    private(set) var updateTimeoutCallCount = 0
 
     func updateTimeout(timeout: Double) {
-        self.timeout = timeout
+        updateTimeoutCallCount += 1
     }
 
     @discardableResult
@@ -202,6 +204,7 @@ private final class MockTxnHTTPClient: HTTPClientAdapter {
         completionHandler: ((RoktHTTPRequestResult) -> Void)?
     ) -> URLRequest? {
         capturedHeaders.append(headers ?? [:])
+        self.requestTimeout = requestTimeout
         let response = results[min(callCount, results.count - 1)]
         callCount += 1
 

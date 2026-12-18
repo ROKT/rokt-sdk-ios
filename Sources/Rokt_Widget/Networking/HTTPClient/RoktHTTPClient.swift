@@ -69,9 +69,16 @@ internal final class RoktHTTPClient: HTTPClientAdapter {
     private let emptyDataStatusCodes: Set<Int> = [204, 205]
     private let makeAPISession: (URLSessionConfiguration) -> URLSession
 
+    private static let maxCustomTimeoutSessions = 8
+
     private(set) var session: URLSession = .shared
-    // Serialises `session`, which `updateTimeout` reassigns on the request hot path.
+    // Serialises `session` and `customTimeoutSessions`.
     private let sessionLock = NSLock()
+    // Per-timeout API sessions keyed by timeout in seconds, guarded by `sessionLock`.
+    // Keeps per-request `timeoutIntervalForResource` aligned with `requestTimeout`
+    // without mutating the shared `session` on the request hot path.
+    private var customTimeoutSessions: [TimeInterval: URLSession] = [:]
+    private var customTimeoutSessionOrder: [TimeInterval] = []
     private(set) var downloadSession: URLSession = .shared
     private(set) var encoders: [RoktHTTPParameterEncoder] = []
 
@@ -152,10 +159,37 @@ internal final class RoktHTTPClient: HTTPClientAdapter {
 
     // Runs `body` under the lock; callers create and resume the task inside, binding it
     // to a live session rather than a reference used after a concurrent swap.
-    private func withSession<T>(_ body: (URLSession) -> T) -> T {
+    private func withSession<T>(
+        forRequestTimeout requestTimeout: TimeInterval? = nil,
+        _ body: (URLSession) -> T
+    ) -> T {
         sessionLock.lock()
         defer { sessionLock.unlock() }
-        return body(session)
+        guard let requestTimeout, requestTimeout.isFinite, requestTimeout > 0 else {
+            return body(session)
+        }
+        let currentConfiguration = session.configuration
+        if currentConfiguration.timeoutIntervalForRequest == requestTimeout,
+           currentConfiguration.timeoutIntervalForResource == requestTimeout {
+            return body(session)
+        }
+        if let existing = customTimeoutSessions[requestTimeout] {
+            return body(existing)
+        }
+        let customConfiguration = (currentConfiguration.copy() as? URLSessionConfiguration) ?? currentConfiguration
+        customConfiguration.timeoutIntervalForRequest = requestTimeout
+        customConfiguration.timeoutIntervalForResource = requestTimeout
+        Self.disableCookieHandling(on: customConfiguration)
+        let customSession = makeAPISession(customConfiguration)
+        if customTimeoutSessionOrder.count >= Self.maxCustomTimeoutSessions,
+           let evictedTimeout = customTimeoutSessionOrder.first {
+            customTimeoutSessionOrder.removeFirst()
+            let evictedSession = customTimeoutSessions.removeValue(forKey: evictedTimeout)
+            evictedSession?.finishTasksAndInvalidate()
+        }
+        customTimeoutSessions[requestTimeout] = customSession
+        customTimeoutSessionOrder.append(requestTimeout)
+        return body(customSession)
     }
 
     @discardableResult
@@ -191,7 +225,7 @@ internal final class RoktHTTPClient: HTTPClientAdapter {
         }
 
         onRequestStart?()
-        withSession { session in
+        withSession(forRequestTimeout: requestTimeout) { session in
             session.dataTask(with: request) { [weak self] (data, response, error) in
                 guard let self else { return }
 
@@ -241,7 +275,7 @@ internal final class RoktHTTPClient: HTTPClientAdapter {
 
         request.httpMethod = method.asURLHTTPMethod
 
-        if let customTimeout = requestTimeout {
+        if let customTimeout = requestTimeout, customTimeout.isFinite, customTimeout > 0 {
             request.timeoutInterval = customTimeout
         }
 
@@ -303,6 +337,9 @@ internal final class RoktHTTPClient: HTTPClientAdapter {
 
     deinit {
         session.finishTasksAndInvalidate()
+        for customSession in customTimeoutSessions.values {
+            customSession.finishTasksAndInvalidate()
+        }
         downloadSession.finishTasksAndInvalidate()
     }
 }

@@ -27,6 +27,8 @@ final class TestOffersService: XCTestCase {
         private(set) var requestCount = 0
         private(set) var lastParameters: RoktHTTPParameters?
         private(set) var lastHeaders: RoktHTTPHeaders?
+        private(set) var lastRequestTimeout: TimeInterval?
+        private(set) var updateTimeoutCallCount = 0
 
         init(responseData: Data?, statusCode: Int) {
             responses = [StubResponse(data: responseData, status: statusCode)]
@@ -40,7 +42,9 @@ final class TestOffersService: XCTestCase {
             responses = sequence
         }
 
-        func updateTimeout(timeout: Double) {}
+        func updateTimeout(timeout: Double) {
+            updateTimeoutCallCount += 1
+        }
 
         @discardableResult
         func startRequestWith(
@@ -56,6 +60,7 @@ final class TestOffersService: XCTestCase {
         ) -> URLRequest? {
             lastParameters = parameters
             lastHeaders = headers
+            lastRequestTimeout = requestTimeout
             let response = responses[min(requestCount, responses.count - 1)]
             requestCount += 1
             let url = URL(string: urlAddress) ?? URL(string: Environment.Prod.gatewayBaseURL)!
@@ -622,5 +627,21 @@ final class TestOffersService: XCTestCase {
         // Session was cleared, so a subsequent offers call would send no Authorization and re-mint.
         let header = await sessionManager.authorizationHeader
         XCTAssertNil(header)
+    }
+
+    func test_getExperienceData_passesPerRequestTimeoutWithoutMutatingSharedSession() async {
+        let stub = StubHTTPClient(responseData: Data(offersResponse.utf8), statusCode: 200)
+        let service = makeService(stub)
+
+        let completed = expectation(description: "offers experience returned")
+        service.getExperienceData(viewName: "checkout", attributes: [:], config: nil, successLayout: { _ in
+            completed.fulfill()
+        }, failure: { error, _, _ in
+            XCTFail("unexpected failure: \(error)")
+        })
+
+        await fulfillment(of: [completed], timeout: 5)
+        XCTAssertEqual(stub.lastRequestTimeout, 7)
+        XCTAssertEqual(stub.updateTimeoutCallCount, 0)
     }
 }

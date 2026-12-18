@@ -26,14 +26,16 @@ class MockRoktInternalImplementation: RoktInternalImplementation {
                                                   selectionId: String,
                                                   viewName: String? = nil,
                                                   attributes: [String: String],
-                                                  cacheGeneration: String? = nil) -> LayoutPageExecutePayload? {
+                                                  cacheGeneration: String? = nil,
+                                                  privacyControl: RoktPrivacyControl? = nil) -> LayoutPageExecutePayload? {
         executingPageString = page
         executingLayoutPage = super.processLayoutPageExecutePayload(
             page,
             selectionId: selectionId,
             viewName: viewName,
             attributes: attributes,
-            cacheGeneration: cacheGeneration
+            cacheGeneration: cacheGeneration,
+            privacyControl: privacyControl
         )
         return executingLayoutPage
     }
