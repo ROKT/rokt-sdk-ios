@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/2.0.0.
 
 ## [Unreleased]
 
+## [5.8.0] - 2026-12-18
+
+### Core
+
+#### Added
+
+- Support deferred attribute invalidation via token
+
+#### Fixed
+
+- Write cache JSON atomically and read unmapped
+- Disable auto-retry on card purchase POST
+- Harden event batching, queueing, sessions, and timeouts
+
+#### Changed
+
+- Wait for overlay transitions to settle in cache-execute UI test
+- Bump the major group across 2 directories with 2 updates
+- Isolate event recorder in duplicate async POST unit test
+
 ## [5.7.0] - 2026-12-15
 
 ### Core
@@ -846,7 +866,8 @@ For a complete migration walkthrough with before/after code examples, see the [v
 - Fix threading crash in BaseDependencyInjection sharedItems
 - Open linked URLs from bottomsheet in full-screen height
 
-[unreleased]: https://github.com/ROKT/rokt-sdk-ios/compare/5.7.0...HEAD
+[unreleased]: https://github.com/ROKT/rokt-sdk-ios/compare/5.8.0...HEAD
+[5.8.0]: https://github.com/ROKT/rokt-sdk-ios/compare/5.7.0...5.8.0
 [5.7.0]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.3...5.7.0
 [5.6.3]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.1...5.6.3
 [5.6.2]: https://github.com/ROKT/rokt-sdk-ios/compare/5.6.1...5.6.2
