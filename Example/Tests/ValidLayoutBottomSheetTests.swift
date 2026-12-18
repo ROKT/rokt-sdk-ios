@@ -89,14 +89,9 @@ final class ValidLayoutBottomSheetTests: QuickSpec {
                 }
 
                 afterEach {
-                    // Dismiss the bottom sheet modal if it's still on screen so
-                    // the next test starts with a clean window hierarchy and
-                    // the SDK isn't holding a reference to a presented
-                    // controller from a previous run.
-                    if let viewController = UIApplication.topViewController(),
-                       viewController is RoktUXSwiftUIViewController {
-                        viewController.dismiss(animated: false)
-                    }
+                    testVC?.waitForPresentedOverlayDismissal(
+                        expectingPresentation: testVC?.didStartSDKExecution == true
+                    )
 
                     // Reset state
                     events = []

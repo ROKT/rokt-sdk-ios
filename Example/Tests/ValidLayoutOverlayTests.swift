@@ -109,12 +109,9 @@ final class ValidLayoutOverlayTests: QuickSpec {
                 }
 
                 afterEach {
-                    // Clean up any view controllers to prevent memory leaks
-                    if let viewController = UIApplication.topViewController(),
-                       viewController is RoktUXSwiftUIViewController {
-                        // Dismiss the Rokt view controller
-                        viewController.dismiss(animated: false)
-                    }
+                    testVC?.waitForPresentedOverlayDismissal(
+                        expectingPresentation: testVC?.didStartSDKExecution == true
+                    )
 
                     // Reset state
                     events = []

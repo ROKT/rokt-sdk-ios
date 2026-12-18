@@ -139,7 +139,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     self.stubInit(kValidInitWithCacheFilename)
 
                     // Stub response for execute call
-                    self.stubExecute(kValidLayoutOverlayFilename, isLayout: true)
+                    self.stubExecute(kValidLayoutEmbeddedFilename, isLayout: true)
 
                     mockImplementation.executingLayoutPage = nil
 
@@ -150,8 +150,8 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                 }
 
                 it("uses execute response when no cache config") {
-                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutOverlayFilename)
-                    let stubNewResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutGroupedFilename)
+                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbeddedFilename)
+                    let stubNewResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbedded4Filename)
 
                     // Initial execute with original response
                     self.executeRokt()
@@ -160,7 +160,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     )
 
                     // Stub execute to return new response
-                    self.stubExecute(kValidLayoutGroupedFilename, isLayout: true)
+                    self.stubExecute(kValidLayoutEmbedded4Filename, isLayout: true)
 
                     // Reset executingLayoutPage before second execute
                     mockImplementation.executingLayoutPage = nil
@@ -181,7 +181,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                             cacheAttributes: self.mockedAttributes
                         ))
                         .build()
-                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutOverlayFilename)
+                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbeddedFilename)
 
                     // Initial execute with original response
                     self.executeRokt(config: config)
@@ -189,7 +189,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                         .toEventually(equal(stubCachedResponseAsString), timeout: kPipelineWaitTimeout)
 
                     // Stub execute to return new response
-                    self.stubExecute(kValidLayoutGroupedFilename, isLayout: true)
+                    self.stubExecute(kValidLayoutEmbedded4Filename, isLayout: true)
 
                     // Second execute with same config, returning new response
                     self.executeRokt(config: config)
@@ -206,7 +206,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                             cacheAttributes: self.mockedAttributes
                         ))
                         .build()
-                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutOverlayFilename)
+                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbeddedFilename)
 
                     // Initial execute with original response
                     self.executeRokt(config: config)
@@ -216,7 +216,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     )
 
                     // Stub execute to return new response
-                    self.stubExecute(kValidLayoutGroupedFilename, isLayout: true)
+                    self.stubExecute(kValidLayoutEmbedded4Filename, isLayout: true)
 
                     // Second execute with different cache attributes, returning new response
                     let newConfig = RoktConfig.Builder()
@@ -227,7 +227,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     self.executeRokt(config: newConfig)
 
                     // Check uses new response
-                    let stubNewResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutGroupedFilename)
+                    let stubNewResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbedded4Filename)
                     expect(mockImplementation.executingPageString).toEventually(
                         equal(stubNewResponseAsString),
                         timeout: kPipelineWaitTimeout
@@ -239,7 +239,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     let config = RoktConfig.Builder()
                         .cacheConfig(RoktConfig.CacheConfig())
                         .build()
-                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutOverlayFilename)
+                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbeddedFilename)
 
                     // Initial execute with execute attributes, returning original response
                     self.executeRokt(attributes: self.mockedAttributes, config: config)
@@ -249,7 +249,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     )
 
                     // Stub execute to return new response
-                    self.stubExecute(kValidLayoutGroupedFilename, isLayout: true)
+                    self.stubExecute(kValidLayoutEmbedded4Filename, isLayout: true)
 
                     // Second execute with same execute attributes, returning new response
                     self.executeRokt(attributes: self.mockedAttributes, config: config)
@@ -266,7 +266,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     let config = RoktConfig.Builder()
                         .cacheConfig(RoktConfig.CacheConfig())
                         .build()
-                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutOverlayFilename)
+                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbeddedFilename)
 
                     // Initial execute with execute attributes, returning original response
                     self.executeRokt(attributes: self.mockedAttributes, config: config)
@@ -276,13 +276,13 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     )
 
                     // Stub execute to return new response
-                    self.stubExecute(kValidLayoutGroupedFilename, isLayout: true)
+                    self.stubExecute(kValidLayoutEmbedded4Filename, isLayout: true)
 
                     // Second execute with different execute attributes, returning new response
                     self.executeRokt(attributes: self.mockedNonMatchingAttributes, config: config)
 
                     // Check uses new response
-                    let stubNewResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutGroupedFilename)
+                    let stubNewResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbedded4Filename)
                     expect(mockImplementation.executingPageString).toEventually(
                         equal(stubNewResponseAsString),
                         timeout: kPipelineWaitTimeout
@@ -294,7 +294,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     let config = RoktConfig.Builder()
                         .cacheConfig(RoktConfig.CacheConfig())
                         .build()
-                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutOverlayFilename)
+                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbeddedFilename)
 
                     // Initial execute with execute attributes, returning original response
                     self.executeRokt(attributes: self.mockedAttributes, config: config)
@@ -304,7 +304,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     )
 
                     // Stub execute to return new response
-                    self.stubExecute(kValidLayoutGroupedFilename, isLayout: true)
+                    self.stubExecute(kValidLayoutEmbedded4Filename, isLayout: true)
 
                     // Second execute with reordered attributes, returning new response
                     self.executeRokt(attributes: self.mockedReorderedAttributes, config: config)
@@ -321,7 +321,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     let config = RoktConfig.Builder()
                         .cacheConfig(RoktConfig.CacheConfig())
                         .build()
-                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutOverlayFilename)
+                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbeddedFilename)
 
                     // Initial execute with execute viewName and attributes, returning original response
                     self.executeRokt(viewName: self.mockedViewName, attributes: self.mockedAttributes, config: config)
@@ -331,7 +331,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     )
 
                     // Stub execute to return new response
-                    self.stubExecute(kValidLayoutGroupedFilename, isLayout: true)
+                    self.stubExecute(kValidLayoutEmbedded4Filename, isLayout: true)
 
                     // Second execute with same viewName and attributes, returning new response
                     self.executeRokt(viewName: self.mockedViewName, attributes: self.mockedAttributes, config: config)
@@ -348,7 +348,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     let config = RoktConfig.Builder()
                         .cacheConfig(RoktConfig.CacheConfig())
                         .build()
-                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutOverlayFilename)
+                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbeddedFilename)
 
                     // Initial execute with execute attributes, returning original response
                     self.executeRokt(attributes: self.mockedAttributes, config: config)
@@ -358,7 +358,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     )
 
                     // Stub execute to return new response
-                    self.stubExecute(kValidLayoutGroupedFilename, isLayout: true)
+                    self.stubExecute(kValidLayoutEmbedded4Filename, isLayout: true)
 
                     // Second execute with different viewName, returning new response
                     self.executeRokt(
@@ -368,7 +368,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     )
 
                     // Check uses new response
-                    let stubNewResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutGroupedFilename)
+                    let stubNewResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbedded4Filename)
                     expect(mockImplementation.executingPageString).toEventually(
                         equal(stubNewResponseAsString),
                         timeout: kPipelineWaitTimeout
@@ -466,8 +466,11 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     Mocker.removeAll()
                     mockImplementation.txnPendingEventStore = TxnPendingEventStore(fileURL: nil)
                     Rokt.shared.roktImplementation = mockImplementation
+                    var pendingOverlayPresentations = 0
                     defer {
-                        testVC.dismiss(animated: false)
+                        testVC.waitForPresentedOverlayDismissal(
+                            expectingPresentation: pendingOverlayPresentations > 0
+                        )
                         Rokt.shared.roktImplementation = previousImplementation
                         config.environment = previousEnvironment
                     }
@@ -520,6 +523,8 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
 
                     var firstDismissalStarted = false
                     var firstDismissed = false
+                    var firstOverlaySettled = false
+                    pendingOverlayPresentations += 1
                     self.executeRokt(attributes: ["confirmation": "first"], config: cacheConfig)
                     expect { () -> Bool in
                         guard hasRecordedAndCachedFirstResponse() else { return false }
@@ -535,6 +540,10 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                               testVC.transitionCoordinator == nil else {
                             return false
                         }
+                        if !firstOverlaySettled {
+                            firstOverlaySettled = true
+                            pendingOverlayPresentations -= 1
+                        }
                         EventQueue.flush()
                         return EventDeliveryFence.shared.isIdle
                     }
@@ -549,9 +558,11 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
 
                     let implementation = Rokt.shared.roktImplementation
                     events.removeAll()
+                    pendingOverlayPresentations += 1
                     implementation.execute(attributes: ["confirmation": "second"], config: cacheConfig)
                     var dismissalStarted = false
                     var secondDismissed = false
+                    var secondOverlaySettled = false
                     expect { () -> Bool in
                         let hasImpression = events.contains { $0.countKey() == impression.countKey() }
                         if !dismissalStarted,
@@ -565,9 +576,14 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                         }
                         guard secondDismissed,
                               testVC.presentedViewController == nil,
+                              testVC.transitionCoordinator == nil,
                               offersRequestCount >= 2,
                               hasImpression else {
                             return false
+                        }
+                        if !secondOverlaySettled {
+                            secondOverlaySettled = true
+                            pendingOverlayPresentations -= 1
                         }
                         EventQueue.flush()
                         return EventDeliveryFence.shared.isIdle
@@ -667,6 +683,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                 }
 
                 afterEach {
+                    testVC?.waitForPresentedOverlayDismissal()
                     RoktSDKDateHandler.customDate = nil
                     self.deleteExperienceCacheTestFiles()
                     mockImplementation.executingLayoutPage = nil
@@ -682,7 +699,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                     self.stubInit(validInitFilename)
 
                     // Stub response for execute call
-                    self.stubExecute(kValidLayoutOverlayFilename, isLayout: true)
+                    self.stubExecute(kValidLayoutEmbeddedFilename, isLayout: true)
 
                     mockImplementation.executingLayoutPage = nil
 
@@ -700,8 +717,8 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                             cacheAttributes: self.mockedAttributes
                         ))
                         .build()
-                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutOverlayFilename)
-                    let stubNewResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutGroupedFilename)
+                    let stubCachedResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbeddedFilename)
+                    let stubNewResponseAsString = self.expectedOffersPage(forV1Fixture: kValidLayoutEmbedded4Filename)
 
                     self.executeRokt(config: config)
                     expect(mockImplementation.executingPageString).toEventually(
@@ -709,7 +726,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                         timeout: kPipelineWaitTimeout
                     )
 
-                    self.stubExecute(kValidLayoutGroupedFilename, isLayout: true)
+                    self.stubExecute(kValidLayoutEmbedded4Filename, isLayout: true)
                     self.executeRokt(config: config)
                     expect(mockImplementation.executingPageString).toEventually(
                         equal(stubNewResponseAsString),
@@ -718,6 +735,7 @@ class RoktExperienceCacheExecuteTests: QuickSpec {
                 }
 
                 afterEach {
+                    testVC?.waitForPresentedOverlayDismissal()
                     self.deleteExperienceCacheTestFiles()
                     testVC = nil
                     UIApplication.shared.keyWindow!.rootViewController = nil

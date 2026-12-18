@@ -51,10 +51,9 @@ final class ValidLayoutGroupedTests: QuickSpec {
                 }
 
                 afterEach {
-                    if let viewController = UIApplication.topViewController(),
-                       viewController is RoktUXSwiftUIViewController {
-                        viewController.dismiss(animated: false)
-                    }
+                    testVC?.waitForPresentedOverlayDismissal(
+                        expectingPresentation: testVC?.didStartSDKExecution == true
+                    )
 
                     events = []
                     errors = []

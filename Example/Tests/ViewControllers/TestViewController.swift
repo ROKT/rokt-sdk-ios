@@ -12,7 +12,7 @@ class TestViewController: UIViewController {
     var cutOffParentSize: CGSize?
     var pageInitAttr: String?
     var embeddedLocation1, embeddedLocation2, embeddedLocation4: RoktEmbeddedView!
-    private var didStartSDKExecution = false
+    private(set) var didStartSDKExecution = false
 
     override func viewDidLoad() {
         intitialSDK()
@@ -109,6 +109,61 @@ extension TestViewController {
 extension UIViewController {
     static func clearTestWindowRoot() {
         UIApplication.shared.roktTestWindow?.rootViewController = nil
+    }
+
+    /// Waits for any in-flight overlay presentation and dismissal on this presenter to settle
+    /// before releasing the presenter or clearing the shared test window root.
+    func waitForPresentedOverlayDismissal(
+        expectingPresentation: Bool = false,
+        timeout: TimeInterval = 5.0
+    ) {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        var handledPresentation = false
+
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if hasActivePresentationTransition() {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+                if presentedViewController == nil && !hasActivePresentationTransition() {
+                    handledPresentation = true
+                }
+                continue
+            }
+
+            if presentedViewController != nil {
+                var dismissed = false
+                dismiss(animated: false) {
+                    dismissed = true
+                }
+                while ProcessInfo.processInfo.systemUptime < deadline {
+                    if dismissed && presentedViewController == nil && !hasActivePresentationTransition() {
+                        break
+                    }
+                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+                }
+                handledPresentation = true
+                continue
+            }
+
+            if expectingPresentation && !handledPresentation {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+                continue
+            }
+
+            return
+        }
+    }
+
+    private func hasActivePresentationTransition() -> Bool {
+        var current: UIViewController? = self
+        while let controller = current {
+            if controller.isBeingPresented
+                || controller.isBeingDismissed
+                || controller.transitionCoordinator != nil {
+                return true
+            }
+            current = controller.presentedViewController
+        }
+        return false
     }
 }
 
