@@ -1121,7 +1121,7 @@ class RoktInternalImplementation {
                                 config: RoktConfig?) {
         self.roktEvent = onRoktEvent
         self.attributes = attributes
-        processedEvents = PlatformEventProcessor(stateBagManager: stateManager)
+        processedEvents = PlatformEventProcessor(stateBagManager: stateManager, roktImplementation: self)
         fontDiagnostics = FontDiagnosticsViewModel()
         // A call without a config must not inherit the previous call's cache config: that would read
         // and write the cache for a call that never asked for it. The color mode carries over as before.

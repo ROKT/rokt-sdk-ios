@@ -36,9 +36,16 @@ class PlatformEventProcessor {
 
     var processedEvents = ThreadSafeSet<ProcessedEvent>()
     private let stateBagManager: StateBagManaging?
+    private let implementationProvider: () -> RoktInternalImplementation?
 
-    init(stateBagManager: StateBagManaging? = StateBagManager()) {
+    init(stateBagManager: StateBagManaging? = StateBagManager(),
+         roktImplementation: RoktInternalImplementation? = nil) {
         self.stateBagManager = stateBagManager
+        if let roktImplementation {
+            implementationProvider = { [weak roktImplementation] in roktImplementation }
+        } else {
+            implementationProvider = { Rokt.shared.roktImplementation }
+        }
     }
 
     func insertProcessedEvent(_ req: EventRequest) -> Bool {
@@ -86,6 +93,7 @@ class PlatformEventProcessor {
     }
 
     private func processTimingRequests(events: [PlatformEvent], selectionId: String) {
+        guard let implementation = implementationProvider() else { return }
         // SignalImpression events carrying the placement-interactive marker; they hold the
         // pluginId/pluginName/eventTime in the flattened `data` map.
         events.filter {
@@ -99,16 +107,16 @@ class PlatformEventProcessor {
             let eventTime = event.data[Self.dataEventTimeKey]
                 .flatMap(EventDateFormatter.dateFormatter.date(from:))
 
-            Rokt.shared.roktImplementation.processedTimingsRequests?.setPlacementInteractiveTime(
+            implementation.processedTimingsRequests?.setPlacementInteractiveTime(
                 selectionId: selectionId,
                 eventTime
             )
-            Rokt.shared.roktImplementation.processedTimingsRequests?.setPluginAttributes(
+            implementation.processedTimingsRequests?.setPluginAttributes(
                 selectionId: selectionId,
                 pluginId: pluginId,
                 pluginName: pluginName
             )
-            Rokt.shared.roktImplementation.processedTimingsRequests?.processTimingsRequest(
+            implementation.processedTimingsRequests?.processTimingsRequest(
                 selectionId: selectionId
             )
         }
@@ -125,6 +133,7 @@ class PlatformEventProcessor {
     private func sendAndCacheEvents(events: [PlatformEvent],
                                     cacheProperties: LayoutPageCacheProperties?) {
         let nonDiagnosticEvents = events.filter { $0.eventType != Wire.sdkDiagnostic }
+        guard !nonDiagnosticEvents.isEmpty, let implementation = implementationProvider() else { return }
 
         let sendEvents = { (events: [PlatformEvent]) in
             RealTimeEventManager.shared.markEventsAsTriggered(
@@ -140,20 +149,18 @@ class PlatformEventProcessor {
             }
             for sessionId in sessionOrder {
                 guard let batch = eventsBySession[sessionId], !batch.isEmpty else { continue }
-                Rokt.shared.roktImplementation.dispatchTxnEvents(
+                implementation.dispatchTxnEvents(
                     batch,
                     sourceSessionId: sessionId.isEmpty ? nil : sessionId
                 )
             }
         }
 
-        guard !nonDiagnosticEvents.isEmpty else { return }
-
         // In-memory dedup runs unconditionally, regardless of cache state. Always-resend events
         // (user interactions and product responses) are exempt so repeated actions are never dropped.
         // A placement rendered from the cache also checks its own set: a later execute may have
         // replaced the shared one, and an event it already sent must not go out again.
-        let sentEventHashes = Rokt.shared.roktImplementation.sentEventHashes
+        let sentEventHashes = implementation.sentEventHashes
         var newEventHashes: [String] = []
         let newEvents = nonDiagnosticEvents.filter { event in
             guard Self.shouldDeduplicate(event) else { return true }
@@ -174,7 +181,7 @@ class PlatformEventProcessor {
         // enabled and this placement came with cache properties, which it only has when its own
         // execute had caching configured. The current config is not checked: a later execute
         // with a different config must not stop a placement still on screen from persisting.
-        guard Rokt.shared.roktImplementation.initFeatureFlags.isEnabled(.cacheEnabled),
+        guard implementation.initFeatureFlags.isEnabled(.cacheEnabled),
               let cacheProperties
         else { return }
 

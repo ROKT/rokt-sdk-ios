@@ -9,7 +9,6 @@ final class TestPlatformEventProcessorDedup: XCTestCase {
 
     private var sut: PlatformEventProcessor!
     private var impl: RoktInternalImplementation!
-    private var originalImpl: RoktInternalImplementation!
     private var stub: MockTxnEventsHTTPClient!
 
     private let cacheFlagKey = "mobile-sdk-use-sdk-cache"
@@ -21,9 +20,9 @@ final class TestPlatformEventProcessorDedup: XCTestCase {
         XCTestCase.prepareExperienceCacheTestFiles()
         XCTestCase.deleteExperienceCacheTestFiles()
 
-        // Swap the shared implementation for a controlled instance with an injected txn HTTP stub so
-        // we can observe exactly which events reach the wire. Cache is OFF by default on a fresh impl.
-        originalImpl = Rokt.shared.roktImplementation
+        // Inject a controlled implementation with a txn HTTP stub directly into the processor so
+        // delayed callbacks from other tests on `Rokt.shared.roktImplementation` cannot pollute
+        // `impl.sentEventHashes` or `stub`. Cache is OFF by default on a fresh impl.
         stub = MockTxnEventsHTTPClient()
         impl = RoktInternalImplementation()
         impl.roktTagId = "tag-1"
@@ -38,18 +37,15 @@ final class TestPlatformEventProcessorDedup: XCTestCase {
                 sleep: { _ in }
             )
         }
-        Rokt.shared.roktImplementation = impl
 
-        sut = PlatformEventProcessor()
+        sut = PlatformEventProcessor(roktImplementation: impl)
     }
 
     override func tearDown() {
         XCTestCase.deleteExperienceCacheTestFiles()
-        Rokt.shared.roktImplementation = originalImpl
         sut = nil
         impl = nil
         stub = nil
-        originalImpl = nil
         super.tearDown()
     }
 
@@ -270,5 +266,34 @@ final class TestPlatformEventProcessorDedup: XCTestCase {
         }
         waitUntil({ stored().count == 2 }, timeout: 10)
         XCTAssertTrue(stored().contains("hash-sent-earlier"))
+    }
+
+    func testProcessorBoundToAnotherImplementationDoesNotMutateSharedSingleton() {
+        let originalImpl = Rokt.shared.roktImplementation
+        Rokt.shared.roktImplementation = impl
+        defer { Rokt.shared.roktImplementation = originalImpl }
+
+        let otherStub = MockTxnEventsHTTPClient()
+        let otherImpl = RoktInternalImplementation()
+        otherImpl.roktTagId = "tag-2"
+        otherImpl.makeTxnEventServiceOverride = { tagId in
+            TxnEventService(
+                environment: .Prod,
+                accountId: tagId,
+                sdkVersion: "5.2.2",
+                sessionManager: TxnSessionManager(),
+                httpClient: otherStub,
+                baseBackoff: 0,
+                sleep: { _ in }
+            )
+        }
+        let otherProcessor = PlatformEventProcessor(roktImplementation: otherImpl)
+
+        otherProcessor.process(payload([.mock(eventType: .SignalImpression)]), executeId: "2", cacheProperties: nil)
+        waitUntil { otherStub.callCount == 1 }
+
+        XCTAssertEqual(otherImpl.sentEventHashes.count, 1)
+        XCTAssertEqual(impl.sentEventHashes.count, 0)
+        XCTAssertEqual(stub.callCount, 0)
     }
 }
