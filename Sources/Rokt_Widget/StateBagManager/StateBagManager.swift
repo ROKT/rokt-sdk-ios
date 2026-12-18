@@ -13,6 +13,7 @@ protocol StateBagManaging {
 
 class StateBagManager: StateBagManaging {
     private(set) var stateMap: [String: any Bag] = [:]
+    var onFinishInstantPurchase: ((String) -> Void)?
 
     func addState(id: String, state: any Bag) {
         stateMap[id] = state
@@ -41,6 +42,7 @@ class StateBagManager: StateBagManaging {
     func finishInstantPurchase(id: String) {
         stateMap[id]?.instantPurchaseInitiated = false
         checkRemoveState(id: id)
+        onFinishInstantPurchase?(id)
     }
 
     func find(where: (any Bag) -> Bool) -> (any Bag)? {

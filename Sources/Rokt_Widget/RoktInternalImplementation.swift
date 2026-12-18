@@ -101,10 +101,273 @@ class RoktInternalImplementation {
     var isInitFailedForFont = false
     private(set) var frameworkType: RoktFrameworkType = .iOS
     private var _privacyControl: RoktPrivacyControl?
+    private var _privacyGeneration: UInt64 = 0
     private var hasExecutedInSession = false
     private let privacyControlLock = NSLock()
-    var privacyControl: RoktPrivacyControl? { // periphery:ignore - read by tests
+    var privacyControl: RoktPrivacyControl? {
         privacyControlLock.withLock { _privacyControl }
+    }
+    internal var privacyGeneration: UInt64 {
+        privacyControlLock.withLock { _privacyGeneration }
+    }
+
+    private var _placementPageStore: PlacementPageStore?
+    private let storeExecuteStateLock = NSLock()
+    private var storeExecuteIds: Set<String> = []
+    private var storeExecuteAttributes: [String: [String: String]] = [:]
+    private var storePlatformEventGraceIds: Set<String> = []
+    private var storePlatformEventGraceWorkItems: [String: DispatchWorkItem] = [:]
+    private var pendingStoreCleanupAfterPurchaseIds: Set<String> = []
+    private var storePurchaseGraceIds: Set<String> = []
+    private var pendingPurchaseContextByExecuteId: [String: (layoutId: String, catalogItemId: String)] = [:]
+
+    private static let instantPurchaseFinalizationEventTypes: Set<String> = [
+        "cart_item_instant_purchase",
+        "cart_item_instant_purchase_failure",
+        "instant_purchase_dismissal"
+    ]
+
+    @MainActor
+    internal var placementPageStore: PlacementPageStore {
+        if let existing = _placementPageStore {
+            return existing
+        }
+        let store = PlacementPageStore(implementation: self)
+        _placementPageStore = store
+        return store
+    }
+
+    private func isStoreExecute(_ executeId: String) -> Bool {
+        storeExecuteStateLock.withLock { storeExecuteIds.contains(executeId) }
+    }
+
+    private func isStoreExecuteOrDraining(_ executeId: String) -> Bool {
+        storeExecuteStateLock.withLock {
+            storeExecuteIds.contains(executeId)
+                || storePlatformEventGraceIds.contains(executeId)
+                || pendingStoreCleanupAfterPurchaseIds.contains(executeId)
+                || storePurchaseGraceIds.contains(executeId)
+        }
+    }
+
+    private enum StorePlatformEventRoute {
+        case none
+        case all
+        case purchaseFinalizationOnly
+    }
+
+    private func storePlatformEventRoute(for executeId: String) -> StorePlatformEventRoute {
+        storeExecuteStateLock.withLock {
+            if storeExecuteIds.contains(executeId) || storePlatformEventGraceIds.contains(executeId) {
+                return .all
+            }
+            if pendingStoreCleanupAfterPurchaseIds.contains(executeId)
+                || storePurchaseGraceIds.contains(executeId) {
+                return .purchaseFinalizationOnly
+            }
+            return .none
+        }
+    }
+
+    private func filterPurchaseFinalizationEvents(in payload: [String: Any]) -> [String: Any]? {
+        guard let events = payload["events"] as? [[String: Any]] else { return nil }
+        let allowed = events.filter { event in
+            guard let eventType = event["event_type"] as? String else { return false }
+            return Self.instantPurchaseFinalizationEventTypes.contains(eventType)
+        }
+        guard !allowed.isEmpty else { return nil }
+        var filtered = payload
+        filtered["events"] = allowed
+        return filtered
+    }
+
+    private func storeAttributes(for executeId: String) -> [String: String]? {
+        storeExecuteStateLock.withLock { storeExecuteAttributes[executeId] }
+    }
+
+    internal func registerStoreExecuteState(
+        _ executeId: String,
+        attributes: [String: String]
+    ) {
+        let cancelledWorkItem: DispatchWorkItem? = storeExecuteStateLock.withLock {
+            storeExecuteIds.insert(executeId)
+            storeExecuteAttributes[executeId] = attributes
+            storePlatformEventGraceIds.remove(executeId)
+            pendingStoreCleanupAfterPurchaseIds.remove(executeId)
+            storePurchaseGraceIds.remove(executeId)
+            pendingPurchaseContextByExecuteId.removeValue(forKey: executeId)
+            return storePlatformEventGraceWorkItems.removeValue(forKey: executeId)
+        }
+        cancelledWorkItem?.cancel()
+    }
+
+    internal func cleanupStoreExecuteState(
+        for executeId: String,
+        deferPlatformEventCleanup: Bool = false
+    ) {
+        removeEventHandler(for: executeId)
+
+        let hasPendingPurchase = stateManager.getState(id: executeId)?.instantPurchaseInitiated == true
+        // A close or page end keeps its grace window; the grace completion then waits for the purchase.
+        if hasPendingPurchase && !deferPlatformEventCleanup {
+            let cancelledWorkItem: DispatchWorkItem? = storeExecuteStateLock.withLock {
+                storeExecuteIds.remove(executeId)
+                storeExecuteAttributes.removeValue(forKey: executeId)
+                storePlatformEventGraceIds.remove(executeId)
+                pendingStoreCleanupAfterPurchaseIds.insert(executeId)
+                return storePlatformEventGraceWorkItems.removeValue(forKey: executeId)
+            }
+            cancelledWorkItem?.cancel()
+            return
+        }
+
+        if deferPlatformEventCleanup {
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.completeStoreExecuteGraceCleanup(for: executeId)
+            }
+            let previousWorkItem: DispatchWorkItem? = storeExecuteStateLock.withLock {
+                storeExecuteIds.remove(executeId)
+                storeExecuteAttributes.removeValue(forKey: executeId)
+                storePlatformEventGraceIds.insert(executeId)
+                return storePlatformEventGraceWorkItems.updateValue(workItem, forKey: executeId)
+            }
+            previousWorkItem?.cancel()
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + eventHandlerGraceInterval,
+                execute: workItem
+            )
+            return
+        }
+
+        let cancelledWorkItem: DispatchWorkItem? = storeExecuteStateLock.withLock {
+            storeExecuteIds.remove(executeId)
+            storeExecuteAttributes.removeValue(forKey: executeId)
+            storePlatformEventGraceIds.remove(executeId)
+            pendingStoreCleanupAfterPurchaseIds.remove(executeId)
+            storePurchaseGraceIds.remove(executeId)
+            pendingPurchaseContextByExecuteId.removeValue(forKey: executeId)
+            return storePlatformEventGraceWorkItems.removeValue(forKey: executeId)
+        }
+        cancelledWorkItem?.cancel()
+        stateManager.removeState(id: executeId)
+    }
+
+    private func completeStoreExecuteGraceCleanup(for executeId: String) {
+        let hasPendingPurchase = stateManager.getState(id: executeId)?.instantPurchaseInitiated == true
+        let shouldRemoveState = storeExecuteStateLock.withLock { () -> Bool in
+            storePlatformEventGraceWorkItems.removeValue(forKey: executeId)
+            let removedGeneral = storePlatformEventGraceIds.remove(executeId) != nil
+            let removedPurchase = storePurchaseGraceIds.remove(executeId) != nil
+            guard removedGeneral || removedPurchase else { return false }
+            if removedGeneral && hasPendingPurchase {
+                pendingStoreCleanupAfterPurchaseIds.insert(executeId)
+                return false
+            }
+            pendingPurchaseContextByExecuteId.removeValue(forKey: executeId)
+            return true
+        }
+        if shouldRemoveState {
+            stateManager.removeState(id: executeId)
+        }
+    }
+
+    private func finishDeferredStoreCleanupIfNeeded(for executeId: String) {
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.completeStoreExecuteGraceCleanup(for: executeId)
+        }
+        let transition: (shouldCleanup: Bool, previousWorkItem: DispatchWorkItem?) =
+            storeExecuteStateLock.withLock {
+                pendingPurchaseContextByExecuteId.removeValue(forKey: executeId)
+                guard pendingStoreCleanupAfterPurchaseIds.remove(executeId) != nil else {
+                    return (false, nil)
+                }
+                storePurchaseGraceIds.insert(executeId)
+                let previous = storePlatformEventGraceWorkItems.updateValue(workItem, forKey: executeId)
+                return (true, previous)
+            }
+        guard transition.shouldCleanup else { return }
+        transition.previousWorkItem?.cancel()
+        removeEventHandler(for: executeId)
+        stateManager.removeState(id: executeId)
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + eventHandlerGraceInterval,
+            execute: workItem
+        )
+    }
+
+    private func wireStateManagerCallbacks() {
+        (stateManager as? StateBagManager)?.onFinishInstantPurchase = { [weak self] executeId in
+            self?.finishDeferredStoreCleanupIfNeeded(for: executeId)
+        }
+    }
+
+    private func cancelPendingStoreExecuteCleanups() {
+        let pendingWorkItems: [DispatchWorkItem] = storeExecuteStateLock.withLock {
+            storePlatformEventGraceIds.removeAll()
+            pendingStoreCleanupAfterPurchaseIds.removeAll()
+            storePurchaseGraceIds.removeAll()
+            pendingPurchaseContextByExecuteId.removeAll()
+            let items = Array(storePlatformEventGraceWorkItems.values)
+            storePlatformEventGraceWorkItems.removeAll()
+            return items
+        }
+        pendingWorkItems.forEach { $0.cancel() }
+    }
+
+    private struct PurchaseFinalizationSnapshot {
+        let contexts: [String: (layoutId: String, catalogItemId: String)]
+        let activeStoreIds: Set<String>
+        let drainingIds: Set<String>
+    }
+
+    private func findPurchaseFinalizationState(
+        identifier: String,
+        catalogItemId: String
+    ) -> (any Bag)? {
+        let snapshot = storeExecuteStateLock.withLock {
+            PurchaseFinalizationSnapshot(
+                contexts: pendingPurchaseContextByExecuteId,
+                activeStoreIds: storeExecuteIds,
+                drainingIds: pendingStoreCleanupAfterPurchaseIds
+            )
+        }
+
+        // 1. Exact match on (layoutId, catalogItemId), preferring active executes over draining ones.
+        let exactMatches = snapshot.contexts.filter {
+            $0.value.layoutId == identifier && $0.value.catalogItemId == catalogItemId
+        }.map(\.key)
+        if let activeId = exactMatches.first(where: { !snapshot.drainingIds.contains($0) }),
+           let state = stateManager.getState(id: activeId),
+           state.instantPurchaseInitiated {
+            return state
+        }
+        if let drainingId = exactMatches.first,
+           let state = stateManager.getState(id: drainingId),
+           state.instantPurchaseInitiated {
+            return state
+        }
+
+        // 2. Match on layoutId alone.
+        let layoutMatches = snapshot.contexts.filter { $0.value.layoutId == identifier }.map(\.key)
+        if let activeId = layoutMatches.first(where: { !snapshot.drainingIds.contains($0) }),
+           let state = stateManager.getState(id: activeId),
+           state.instantPurchaseInitiated {
+            return state
+        }
+        if let drainingId = layoutMatches.first,
+           let state = stateManager.getState(id: drainingId),
+           state.instantPurchaseInitiated {
+            return state
+        }
+
+        // 3. Prefer an active store execute over a torn-down draining one if no UX context was recorded.
+        for activeId in snapshot.activeStoreIds {
+            if let state = stateManager.getState(id: activeId), state.instantPurchaseInitiated {
+                return state
+            }
+        }
+
+        return stateManager.find(where: \.instantPurchaseInitiated)
     }
     // Public-API logs that arrive before init (setCustomBaseURL / setFrameworkType). Held until init
     // sets `roktTagId`, then flushed — the diagnostics send needs the tag id for partner attribution.
@@ -119,7 +382,11 @@ class RoktInternalImplementation {
                                                               featureFlags: [:])
     var processedTimingsRequests: TimingsRequestProcessor?
 
-    var stateManager: StateBagManaging = StateBagManager()
+    var stateManager: StateBagManaging = StateBagManager() {
+        didSet {
+            wireStateManagerCallbacks()
+        }
+    }
 
     // Layout schema version sent on init requests.
     private static var txnLayoutSchemaVersion: String {
@@ -181,6 +448,8 @@ class RoktInternalImplementation {
     // execute. A cache hit satisfies a placement without a network call, and the server is what
     // mints a session.
     private var mustBypassCacheOnNextExecute = false
+    private var pendingCacheClearCount = 0
+    private var cacheClearFailed = false
 
     // Suppresses the experience response read within one execute. View state (sentEventHashes, plugin
     // view states) is only read for the generation of the response being shown, so the fresh response
@@ -271,11 +540,15 @@ class RoktInternalImplementation {
         self.sessionManager = sessionManager ?? SessionManager(managedSessions: managedSessionObjects)
         self.linkHandler = linkHandler
         NetworkingHelper.updateTimeout(timeout: clientTimeoutMilliseconds/1000)
+        wireStateManagerCallbacks()
     }
 
     func purchaseFinalized(identifier: String, catalogItemId: String, success: Bool) {
         RoktAPIHelper.logApiCalled(Self.apiPurchaseFinalizedCode, ["success": "\(success)"])
-        guard let state = stateManager.find(where: \.instantPurchaseInitiated),
+        guard let state = findPurchaseFinalizationState(
+            identifier: identifier,
+            catalogItemId: catalogItemId
+        ),
         let uxHelper = state.uxHelper as? RoktUX else { return }
         uxHelper.instantPurchaseFinalized(
             layoutId: identifier,
@@ -325,11 +598,15 @@ class RoktInternalImplementation {
     /// `ContactAddress` shape expected by a `PaymentExtension`. Email is not part of
     /// `Address`, so it falls back to the partner-supplied `email` attribute.
     /// Returns `nil` if `address` is `nil`.
-    func buildContactAddress(from address: RoktUXHelper.Address?) -> ContactAddress? {
+    func buildContactAddress(
+        from address: RoktUXHelper.Address?,
+        attributes fallbackAttributes: [String: String]? = nil
+    ) -> ContactAddress? {
         guard let address else { return nil }
+        let attrs = fallbackAttributes ?? attributes
         return ContactAddress(
-            name: resolvedContactName(address.name),
-            email: attributes["email"] ?? "",
+            name: resolvedContactName(address.name, attributes: attrs),
+            email: attrs["email"] ?? "",
             addressLine1: address.address1,
             addressLine2: address.address2,
             city: address.city,
@@ -342,31 +619,40 @@ class RoktInternalImplementation {
     /// Fallback: build a `ContactAddress` from partner-supplied attributes
     /// when `TransactionData` has no address. Returns `nil` if
     /// no address attributes were provided.
-    func buildContactAddressFromAttributes() -> ContactAddress? {
-        let line1 = attributes["shippingaddress1"] ?? ""
+    func buildContactAddressFromAttributes(
+        attributes fallbackAttributes: [String: String]? = nil
+    ) -> ContactAddress? {
+        let attrs = fallbackAttributes ?? attributes
+        let line1 = attrs["shippingaddress1"] ?? ""
         guard !line1.isEmpty else { return nil }
         return ContactAddress(
-            name: contactNameFromAttributes(),
-            email: attributes["email"] ?? "",
+            name: contactNameFromAttributes(attrs),
+            email: attrs["email"] ?? "",
             addressLine1: line1,
-            addressLine2: nonEmptyTrimmed(attributes["shippingaddress2"]),
-            city: attributes["shippingcity"],
-            state: attributes["shippingstate"],
-            postalCode: attributes["shippingzipcode"],
-            country: attributes["shippingcountry"]
+            addressLine2: nonEmptyTrimmed(attrs["shippingaddress2"]),
+            city: attrs["shippingcity"],
+            state: attrs["shippingstate"],
+            postalCode: attrs["shippingzipcode"],
+            country: attrs["shippingcountry"]
         )
     }
 
-    private func resolvedContactName(_ name: String) -> String {
+    private func resolvedContactName(
+        _ name: String,
+        attributes fallbackAttributes: [String: String]? = nil
+    ) -> String {
         if let trimmed = nonEmptyTrimmed(name) {
             return trimmed
         }
 
-        return contactNameFromAttributes()
+        return contactNameFromAttributes(fallbackAttributes)
     }
 
-    private func contactNameFromAttributes() -> String {
-        [attributes["firstname"], attributes["lastname"]]
+    private func contactNameFromAttributes(
+        _ fallbackAttributes: [String: String]? = nil
+    ) -> String {
+        let attrs = fallbackAttributes ?? attributes
+        return [attrs["firstname"], attrs["lastname"]]
             .compactMap(nonEmptyTrimmed)
             .joined(separator: " ")
     }
@@ -454,10 +740,16 @@ class RoktInternalImplementation {
             || privacyControl.doNotShareOrSell != nil
         else { return }
 
+        struct PrivacyUpdate {
+            let didChange: Bool
+            let didChangeInMemory: Bool
+            let becameStricter: Bool
+            let newSignature: String
+        }
         // UserDefaults posts its change notification synchronously, so it is read and written outside
         // the lock: an observer that calls back into the SDK must not find the lock held.
         let storedSignature = UserDefaults.standard.string(forKey: Self.lastPrivacyControlSignatureKey)
-        let (didChange, newSignature) = privacyControlLock.withLock { () -> (Bool, String) in
+        let update: PrivacyUpdate = privacyControlLock.withLock {
             let current = _privacyControl
             let merged = RoktPrivacyControl(
                 noFunctionalNumber: privacyControl.noFunctional ?? current?.noFunctional,
@@ -465,6 +757,8 @@ class RoktInternalImplementation {
                 doNotShareOrSellNumber: privacyControl.doNotShareOrSell ?? current?.doNotShareOrSell
             )
             let newSignature = Self.privacyControlSignature(merged)
+            let inMemoryChanged = Self.privacyControlSignature(current) != newSignature
+            let becameStricter = Self.isPrivacyControlStricter(previous: current, current: merged)
             let previousSignature: String? = if let current {
                 Self.privacyControlSignature(current)
             } else if let storedSignature {
@@ -482,32 +776,143 @@ class RoktInternalImplementation {
             }
             if changed {
                 mustBypassCacheOnNextExecute = true
+                pendingCacheClearCount += 1
             }
-            return (changed, newSignature)
+            if becameStricter {
+                _privacyGeneration &+= 1
+            }
+            return PrivacyUpdate(
+                didChange: changed,
+                didChangeInMemory: inMemoryChanged,
+                becameStricter: becameStricter,
+                newSignature: newSignature
+            )
         }
         // shortcut: two concurrent calls can persist the older signature, so the next launch clears the
         // cache once too often or too few; cache keys carry the effective flags, so no stale experience
         // is served. Order the writes on a serial queue if that ever matters.
-        if storedSignature != newSignature {
-            UserDefaults.standard.set(newSignature, forKey: Self.lastPrivacyControlSignatureKey)
+        if storedSignature != update.newSignature {
+            UserDefaults.standard.set(update.newSignature, forKey: Self.lastPrivacyControlSignatureKey)
         }
-        if didChange {
-            ExperienceCacheManager.clearCache()
+        if update.didChange {
+            ExperienceCacheManager.clearCache(
+                success: { [weak self] in
+                    self?.finishPendingCacheClear(succeeded: true)
+                },
+                failure: { [weak self] in
+                    self?.finishPendingCacheClear(succeeded: false)
+                }
+            )
+        }
+        if update.becameStricter {
+            notifyPlacementPageStoreInvalidation()
+        } else if update.didChangeInMemory {
+            notifyPlacementPageStorePrivacyRelaxation()
         }
     }
 
-    private func privacyControlMatches(_ other: RoktPrivacyControl?) -> Bool {
+    internal static func isPrivacyControlStricter(
+        previous: RoktPrivacyControl?,
+        current: RoktPrivacyControl?
+    ) -> Bool {
+        let prevNoFunctional = previous?.noFunctional?.boolValue == true
+        let prevNoTargeting = previous?.noTargeting?.boolValue == true
+        let prevDoNotShareOrSell = previous?.doNotShareOrSell?.boolValue == true
+        let currNoFunctional = current?.noFunctional?.boolValue == true
+        let currNoTargeting = current?.noTargeting?.boolValue == true
+        let currDoNotShareOrSell = current?.doNotShareOrSell?.boolValue == true
+        return (currNoFunctional && !prevNoFunctional)
+            || (currNoTargeting && !prevNoTargeting)
+            || (currDoNotShareOrSell && !prevDoNotShareOrSell)
+    }
+
+    internal func isPrivacyControlStricter(than other: RoktPrivacyControl?) -> Bool {
+        privacyControlLock.withLock {
+            Self.isPrivacyControlStricter(previous: other, current: _privacyControl)
+        }
+    }
+
+    internal func privacyControlMatches(_ other: RoktPrivacyControl?) -> Bool {
         privacyControlLock.withLock {
             Self.privacyControlSignature(_privacyControl) == Self.privacyControlSignature(other)
         }
     }
 
-    private func effectiveCacheAttributes(
+    internal func clearExperienceCache() {
+        privacyControlLock.withLock {
+            mustBypassCacheOnNextExecute = true
+            pendingCacheClearCount += 1
+        }
+        ExperienceCacheManager.clearCache(
+            success: { [weak self] in
+                self?.finishPendingCacheClear(succeeded: true)
+            },
+            failure: { [weak self] in
+                self?.finishPendingCacheClear(succeeded: false)
+            }
+        )
+    }
+
+    private func finishPendingCacheClear(succeeded: Bool) {
+        privacyControlLock.withLock {
+            if pendingCacheClearCount > 0 {
+                pendingCacheClearCount -= 1
+            }
+            if succeeded {
+                if pendingCacheClearCount == 0 {
+                    cacheClearFailed = false
+                }
+            } else {
+                cacheClearFailed = true
+            }
+        }
+    }
+
+    internal func latchPrivacyAndCacheBypassForStore() -> (RoktPrivacyControl?, Bool) {
+        let initialized = isInitialized && roktTagId != nil
+        return privacyControlLock.withLock { () -> (RoktPrivacyControl?, Bool) in
+            let current = _privacyControl
+            let bypass = mustBypassCacheOnNextExecute || pendingCacheClearCount > 0 || cacheClearFailed
+            if initialized {
+                mustBypassCacheOnNextExecute = false
+                hasExecutedInSession = true
+            }
+            return (current, bypass)
+        }
+    }
+
+    private func notifyPlacementPageStorePrivacyRelaxation() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                _placementPageStore?.reopenNoOffersEntriesForPrivacyRelaxation()
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?._placementPageStore?.reopenNoOffersEntriesForPrivacyRelaxation()
+            }
+        }
+    }
+
+    private func notifyPlacementPageStoreInvalidation() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                _placementPageStore?.invalidateAllForSessionOrPrivacyChange()
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?._placementPageStore?.invalidateAllForSessionOrPrivacyChange()
+            }
+        }
+    }
+
+    internal func effectiveCacheAttributes(
         for attributes: [String: String],
-        privacyControl: RoktPrivacyControl?
+        privacyControl: RoktPrivacyControl?,
+        config: RoktConfig? = nil
     ) -> [String: String] {
         // An empty cacheAttributes map would give every call the same key, so it counts as unset.
-        let configuredCacheAttributes = roktConfig.cacheConfig.cacheAttributes ?? [:]
+        let effectiveConfig = config ?? roktConfig
+        let configuredCacheAttributes = effectiveConfig.cacheConfig.cacheAttributes ?? [:]
         var cacheAttributes = configuredCacheAttributes.isEmpty ? attributes : configuredCacheAttributes
         // Purchase attributes in the key come only from the call: a response cached for one payment
         // type or order must never be served to a call carrying another, nor to a call carrying none.
@@ -766,7 +1171,9 @@ class RoktInternalImplementation {
         }
         stateManager.decreasePlacements(id: executeId)
         if stateBag.loadedPlacements <= 0 {
-            clearCallBacks()
+            if !isStoreExecuteOrDraining(executeId) {
+                clearCallBacks()
+            }
             scheduleEventHandlerRemoval(for: executeId)
         }
     }
@@ -783,7 +1190,7 @@ class RoktInternalImplementation {
         return eventHandlers[executeId]
     }
 
-    private func removeEventHandler(for executeId: String) {
+    internal func removeEventHandler(for executeId: String) {
         eventHandlersLock.lock()
         defer { eventHandlersLock.unlock() }
         eventHandlers.removeValue(forKey: executeId)
@@ -798,6 +1205,7 @@ class RoktInternalImplementation {
         eventHandlersLock.unlock()
 
         cancelPendingSizeChanges()
+        cancelPendingStoreExecuteCleanups()
     }
 
     private func invalidateDeferredSessionState() {
@@ -805,6 +1213,7 @@ class RoktInternalImplementation {
             _sessionGeneration &+= 1
             executeIdleObservers.removeAll()
         }
+        notifyPlacementPageStoreInvalidation()
     }
 
     private func takePendingSizeChange(for key: SizeChangeKey) -> DispatchWorkItem? {
@@ -885,12 +1294,14 @@ class RoktInternalImplementation {
                 })
             }
         } else if (uxEvent as? RoktUXEvent.LayoutFailure) != nil {
-
+            let wasStoreExecute = isStoreExecute(executeId)
             callOnRoktEvent(executeId, event: uxEvent.mapToRoktEvent)
             callOnUnLoad(executeId)
-            placements = nil
-            _swiftUiExecuteLayout = nil
-            _swiftUiExecuteLayoutIsReplaceable = true
+            if !wasStoreExecute {
+                placements = nil
+                _swiftUiExecuteLayout = nil
+                _swiftUiExecuteLayoutIsReplaceable = true
+            }
         } else if (uxEvent as? RoktUXEvent.LayoutInteractive) != nil {
             // Track placement load (count gates clearCallBacks).
             callOnLoad(executeId)
@@ -901,6 +1312,12 @@ class RoktInternalImplementation {
             callOnRoktEvent(executeId, event: uxEvent.mapToRoktEvent)
             callOnUnLoad(executeId)
         } else if let event = uxEvent as? RoktUXEvent.CartItemInstantPurchase {
+            storeExecuteStateLock.withLock {
+                pendingPurchaseContextByExecuteId[executeId] = (
+                    layoutId: event.layoutId,
+                    catalogItemId: event.catalogItemId
+                )
+            }
             callOnRoktEvent(executeId, event: RoktEvent.CartItemInstantPurchaseInitiated(
                 identifier: event.layoutId,
                 catalogItemId: event.catalogItemId,
@@ -908,6 +1325,8 @@ class RoktInternalImplementation {
             ))
             callOnRoktEvent(executeId, event: uxEvent.mapToRoktEvent)
         } else if let event = uxEvent as? RoktUXEvent.CartItemDevicePay {
+            let wasStoreExecute = isStoreExecute(executeId)
+            let storeFallbackAttributes = storeAttributes(for: executeId)
             // Forward the public initiation and device-pay events to the partner
             callOnRoktEvent(executeId, event: RoktEvent.CartItemInstantPurchaseInitiated(
                 identifier: event.layoutId,
@@ -915,6 +1334,9 @@ class RoktInternalImplementation {
                 cartItemId: event.cartItemId
             ))
             callOnRoktEvent(executeId, event: uxEvent.mapToRoktEvent)
+            if wasStoreExecute && !isStoreExecute(executeId) {
+                return
+            }
 
             // Map PaymentProvider -> PaymentMethodType. Switching on the enum (not its
             // rawValue) makes a future schema rename a compile-time error rather than a
@@ -971,10 +1393,15 @@ class RoktInternalImplementation {
             let context: PaymentContext
             switch paymentMethod {
             case .afterpay, .paypal:
-                let billing = buildContactAddress(from: event.transactionData?.billingAddress)
-                    ?? buildContactAddressFromAttributes()
-                let shipping = buildContactAddress(from: event.transactionData?.shippingAddress)
-                    ?? buildContactAddressFromAttributes()
+                let fallbackAttributes = storeFallbackAttributes
+                let billing = buildContactAddress(
+                    from: event.transactionData?.billingAddress,
+                    attributes: fallbackAttributes
+                ) ?? buildContactAddressFromAttributes(attributes: fallbackAttributes)
+                let shipping = buildContactAddress(
+                    from: event.transactionData?.shippingAddress,
+                    attributes: fallbackAttributes
+                ) ?? buildContactAddressFromAttributes(attributes: fallbackAttributes)
                 let returnURL: String?
                 let cancelURL: String?
                 if paymentMethod == .paypal {
@@ -1000,10 +1427,15 @@ class RoktInternalImplementation {
             case .card where isBuiltInCardForwarding:
                 // Built-in card forwarding needs shipping/billing for /v1/cart/purchase but
                 // no hosted-approval return/cancel URLs (Step-2 is a direct API call).
-                let billing = buildContactAddress(from: event.transactionData?.billingAddress)
-                    ?? buildContactAddressFromAttributes()
-                let shipping = buildContactAddress(from: event.transactionData?.shippingAddress)
-                    ?? buildContactAddressFromAttributes()
+                let fallbackAttributes = storeFallbackAttributes
+                let billing = buildContactAddress(
+                    from: event.transactionData?.billingAddress,
+                    attributes: fallbackAttributes
+                ) ?? buildContactAddressFromAttributes(attributes: fallbackAttributes)
+                let shipping = buildContactAddress(
+                    from: event.transactionData?.shippingAddress,
+                    attributes: fallbackAttributes
+                ) ?? buildContactAddressFromAttributes(attributes: fallbackAttributes)
                 context = PaymentContext(
                     billingAddress: billing,
                     shippingAddress: shipping,
@@ -1328,6 +1760,10 @@ class RoktInternalImplementation {
         }
     }
 
+    internal func deliverEventToViewListeners(viewName: String?, roktEvent: RoktEvent) {
+        sentEventToListeners(viewName: viewName, roktEvent: roktEvent)
+    }
+
     private func addGlobalEventListener(_ onEvent: @escaping (RoktEvent) -> Void) {
         globalEventListenersLock.lock()
         defer { globalEventListenersLock.unlock() }
@@ -1395,6 +1831,7 @@ class RoktInternalImplementation {
         FontManager.resetDiskPressureState()
         stateManager = StateBagManager()
         clearRetainedExecutionCallbacks()
+        notifyPlacementPageStoreInvalidation()
 
         // Resolves device-local attributes (e.g. Apple Pay capability) that must not be
         // computed inline on selectPlacements' caller. Independent of API init succeeding.
@@ -1673,10 +2110,22 @@ class RoktInternalImplementation {
     }
 
     // Each batch gets a fresh service instance so it rehydrates the latest persisted token.
-    func dispatchTxnEvents(_ events: [TxnEvent]) {
+    // When an event belongs to an earlier session than the currently stored token (for example,
+    // concurrent cold-start selections that minted distinct sessions), route it through `replay`
+    // so it stays stamped with its originating session rather than adopting the newer token.
+    func dispatchTxnEvents(_ events: [TxnEvent], sourceSessionId: String? = nil) {
         guard !events.isEmpty, let roktTagId else { return }
         let service = makeTxnEventServiceOverride?(roktTagId) ?? defaultTxnEventService(roktTagId: roktTagId)
-        Task { try? await service.send(events: events) }
+        Task {
+            if let sourceSessionId, !sourceSessionId.isEmpty {
+                let liveSessionId = await service.sessionManager.currentSessionId
+                if let liveSessionId, !liveSessionId.isEmpty, liveSessionId != sourceSessionId {
+                    try? await service.replay(events: events, sessionId: sourceSessionId)
+                    return
+                }
+            }
+            try? await service.send(events: events)
+        }
     }
 
     // Replays event batches that failed to send in a previous session (offline / rate-limited),
@@ -1725,13 +2174,10 @@ class RoktInternalImplementation {
     /// then is the session wiped, synchronously, so the next placement cannot rehydrate it.
     private func endSession() {
         EventQueue.flush()
-        invalidateDeferredSessionState()
         TxnSessionManager.clearPersistedSession(store: txnSessionStore)
         // The cached experience was fetched inside the dropped session, so it goes with it.
-        ExperienceCacheManager.clearCache()
-        privacyControlLock.withLock {
-            mustBypassCacheOnNextExecute = true
-        }
+        clearExperienceCache()
+        invalidateDeferredSessionState()
     }
 
     private func defaultTxnEventService(roktTagId: String) -> TxnEventService {
@@ -1833,7 +2279,7 @@ class RoktInternalImplementation {
         // the cache, so a suppressed read suppresses both.
         let (requestPrivacyControl, bypassCache) = privacyControlLock.withLock { () -> (RoktPrivacyControl?, Bool) in
             let current = _privacyControl
-            let bypass = mustBypassCacheOnNextExecute
+            let bypass = mustBypassCacheOnNextExecute || pendingCacheClearCount > 0 || cacheClearFailed
             mustBypassCacheOnNextExecute = false
             hasExecutedInSession = true
             return (current, bypass)
@@ -2021,8 +2467,9 @@ class RoktInternalImplementation {
         }
     }
 
-    private func isCacheEnabledAndConfigured() -> Bool {
-        return initFeatureFlags.isEnabled(.cacheEnabled) && roktConfig.cacheConfig.isCacheEnabled()
+    internal func isCacheEnabledAndConfigured(config: RoktConfig? = nil) -> Bool {
+        let effectiveConfig = config ?? roktConfig
+        return initFeatureFlags.isEnabled(.cacheEnabled) && effectiveConfig.cacheConfig.isCacheEnabled()
     }
 
     /// Gate for *reading* the experience cache; writes are unaffected.
@@ -2041,7 +2488,30 @@ class RoktInternalImplementation {
                                          viewName: String? = nil,
                                          attributes: [String: String],
                                          cacheGeneration: String? = nil,
+                                         config: RoktConfig? = nil,
                                          privacyControl: RoktPrivacyControl? = nil) -> LayoutPageExecutePayload? {
+        parseLayoutPageExecutePayload(
+            page,
+            selectionId: selectionId,
+            viewName: viewName,
+            attributes: attributes,
+            cacheGeneration: cacheGeneration,
+            config: config,
+            privacyControl: privacyControl,
+            applyPageSideEffects: true
+        )
+    }
+
+    internal func parseLayoutPageExecutePayload(
+        _ page: String,
+        selectionId: String,
+        viewName: String? = nil,
+        attributes: [String: String],
+        cacheGeneration: String? = nil,
+        config: RoktConfig? = nil,
+        privacyControl: RoktPrivacyControl? = nil,
+        applyPageSideEffects: Bool
+    ) -> LayoutPageExecutePayload? {
         guard let pageData = page.data(using: .utf8) else {
             return nil
         }
@@ -2051,7 +2521,9 @@ class RoktInternalImplementation {
         guard let parseResult = RoktUX.parseExperience(page) else {
             return nil
         }
-        sessionManager.updateSessionId(newSessionId: parseResult.sessionId)
+        if applyPageSideEffects {
+            sessionManager.updateSessionId(newSessionId: parseResult.sessionId)
+        }
 
         processedTimingsRequests?.setExperienceJsonParseTimes(
             selectionId: selectionId,
@@ -2062,9 +2534,11 @@ class RoktInternalImplementation {
         guard let pageModel = parseResult.pageModel else {
             return nil
         }
-        let events = try? decodeOnSeparateThread(UntriggeredEventsContainer.self, pageData)
-        if let events = events {
-            RealTimeEventManager.shared.addUntriggeredEvents(events.untriggeredEvents)
+        if applyPageSideEffects {
+            let events = try? decodeOnSeparateThread(UntriggeredEventsContainer.self, pageData)
+            if let events {
+                RealTimeEventManager.shared.addUntriggeredEvents(events.untriggeredEvents)
+            }
         }
 
         processedTimingsRequests?.setPageProperties(
@@ -2079,7 +2553,8 @@ class RoktInternalImplementation {
             // shift the view-state cache key away from the key used for the response.
             let cacheAttributes = effectiveCacheAttributes(
                 for: attributes,
-                privacyControl: privacyControl
+                privacyControl: privacyControl,
+                config: config
             )
             let experiencesViewState = ExperienceCacheManager.getCachedExperiencesViewState(
                 viewName: viewName, attributes: cacheAttributes, generation: cacheGeneration
@@ -2228,6 +2703,225 @@ class RoktInternalImplementation {
             _swiftUiExecuteLayoutIsReplaceable = true
         }
         return lastExecuteAccepted
+    }
+
+    /// Fetches a placement selection for ``PlacementPageStore`` without mutating the global
+    /// `isExecuting`, `roktConfig`, `placements`, `roktEvent`, or `_swiftUiExecuteLayout` state.
+    internal func fetchPlacementPage(
+        selectionId: String,
+        viewName: String,
+        attributes: [String: String],
+        config: RoktConfig,
+        placementOptions: RoktPlacementOptions?,
+        requestPrivacyControl: RoktPrivacyControl?,
+        bypassCache: Bool,
+        cacheAttributes: [String: String],
+        eventHandler: @escaping (RoktEvent) -> Void,
+        shouldProceed: @escaping () -> Bool,
+        completion: @escaping (PlacementPageFetchResult) -> Void
+    ) {
+        RoktAPIHelper.logApiCalled(Self.apiLayoutCode, [
+            "hasConfig": "true",
+            "colorMode": config.colorModeDiagnosticValue,
+            "cacheEnabled": "\(config.cacheConfig.isCacheEnabled())",
+            "attributeCount": "\(attributes.count)"
+        ])
+
+        processedTimingsRequests?.resetPageTimings(selectionId: selectionId)
+        processedTimingsRequests?.setSelectionStartTime(selectionId: selectionId)
+        if let placementOptions {
+            processedTimingsRequests?.setJointSdkSelectPlacements(
+                selectionId: selectionId,
+                timestamp: placementOptions.jointSdkSelectPlacements
+            )
+        }
+
+        guard isInitialized, let tagId = roktTagId else {
+            RoktLogger.shared.warning("PlacementPageStore execute called while SDK not initialized")
+            RoktAPIHelper.sendDiagnostics(
+                message: Self.notInitializedDiagnosticCode,
+                callStack: isInitFailedForFont ? Self.fontFailedError : Self.initFailedError,
+                severity: .info
+            )
+            completion(.failure(.transient, emitFailureEvent: true))
+            return
+        }
+
+        if #available(iOS 14.5, *) {
+            if !initFeatureFlags.isEnabled(.roktTrackingStatus) &&
+                isPrivacyDenied(ATTrackingManager.trackingAuthorizationStatus) {
+                RoktAPIHelper.sendDiagnostics(
+                    message: Self.trackingConsentDiagnosticCode,
+                    callStack: Self.trackingConsentError,
+                    severity: .warning
+                )
+                completion(.failure(.transient, emitFailureEvent: true))
+                return
+            }
+        }
+
+        if attributes[keyAdsExperienceType] == valueAdsExperienceShoppable {
+            guard validateShoppableAdsFeatureFlag(identifier: viewName, onFailure: eventHandler),
+                  validateShoppableAdsPaymentExtension(identifier: viewName, onFailure: eventHandler) else {
+                // Prerequisite failures (e.g. payment extension registered later) stay retryable.
+                completion(.failure(.transient, emitFailureEvent: false))
+                return
+            }
+        }
+
+        eventHandler(RoktEvent.ShowLoadingIndicator())
+        guard shouldProceed() else { return }
+        processedEvents = PlatformEventProcessor(stateBagManager: stateManager)
+        fontDiagnostics = FontDiagnosticsViewModel()
+
+        FontManager.reRegisterFonts {
+            guard shouldProceed() else { return }
+            if !bypassCache,
+               self.isCacheEnabledAndConfigured(config: config),
+               let cachedExperience = ExperienceCacheManager.getCachedExperienceResponse(
+                   viewName: viewName,
+                   attributes: cacheAttributes,
+                   cacheDuration: config.cacheConfig.cacheDuration
+               ) {
+                self.processedTimingsRequests?.setExperiencesRequestEndTime(selectionId: selectionId)
+                self.processedTimingsRequests?.setSelectionEndTime(selectionId: selectionId)
+                RoktAPIHelper.sendDiagnostics(
+                    message: Self.cacheHitDiagnosticCode,
+                    callStack: String(format: Self.cacheHitMessage, viewName),
+                    severity: .info,
+                    additionalInfo: [
+                        Self.cacheDurationKey: String(config.cacheConfig.cacheDuration),
+                        Self.cacheAttributesKey: Array(cacheAttributes.keys).description
+                    ]
+                )
+                completion(.success(
+                    rawJson: cachedExperience.experienceResponse,
+                    cacheGeneration: cachedExperience.generation,
+                    isCacheHit: true
+                ))
+                return
+            }
+
+            if let pageInitAttr = RoktAPIHelper.getPageInitData(attributes: attributes),
+               let validPageInitTime = self.processedTimingsRequests?.getValidPageInitTime(
+                   selectionId: selectionId,
+                   timeAsString: pageInitAttr
+               ) {
+                self.processedTimingsRequests?.setPageInitTime(
+                    selectionId: selectionId,
+                    time: validPageInitTime
+                )
+            }
+
+            guard shouldProceed() else { return }
+            let offersService = self.makeOffersServiceOverride?(tagId)
+                ?? self.defaultOffersService(roktTagId: tagId)
+            offersService.getExperienceData(
+                viewName: viewName,
+                attributes: attributes,
+                config: config,
+                privacyControl: requestPrivacyControl,
+                onRequestStart: {
+                    self.processedTimingsRequests?.setExperiencesRequestStartTime(selectionId: selectionId)
+                },
+                successLayout: { page in
+                    self.processedTimingsRequests?.setExperiencesRequestEndTime(selectionId: selectionId)
+                    self.processedTimingsRequests?.setSelectionEndTime(selectionId: selectionId)
+                    guard let page else {
+                        completion(.failure(.noOffers, emitFailureEvent: true))
+                        return
+                    }
+                    completion(.success(rawJson: page, cacheGeneration: nil, isCacheHit: false))
+                },
+                failure: { error, statusCode, response in
+                    self.processedTimingsRequests?.setExperiencesRequestEndTime(selectionId: selectionId)
+                    self.processedTimingsRequests?.setSelectionEndTime(selectionId: selectionId)
+                    if let code = statusCode, code != 429 {
+                        self.sendDiagnostics(
+                            Self.executeDiagnosticCode,
+                            error: error,
+                            statusCode: statusCode,
+                            response: response
+                        )
+                    }
+                    completion(.failure(.transient, emitFailureEvent: true))
+                }
+            )
+        }
+    }
+
+    internal func handleStoreRoktUXEvent(_ executeId: String, uxEvent: RoktUXEvent) {
+        guard isStoreExecute(executeId) else { return }
+        callOnRoktUXEvent(executeId, uxEvent: uxEvent)
+    }
+
+    internal func handleStorePlatformEvent(
+        _ executeId: String,
+        payload: [String: Any],
+        cacheProperties: LayoutPageCacheProperties?
+    ) {
+        let effectivePayload: [String: Any]
+        switch storePlatformEventRoute(for: executeId) {
+        case .none:
+            return
+        case .all:
+            effectivePayload = payload
+        case .purchaseFinalizationOnly:
+            guard let filtered = filterPurchaseFinalizationEvents(in: payload) else { return }
+            effectivePayload = filtered
+        }
+        processedEvents?.process(
+            effectivePayload,
+            executeId: executeId,
+            cacheProperties: cacheProperties
+        )
+    }
+
+    /// Renders a placement page payload for ``PlacementPageStore`` using page-scoped config and
+    /// `SlotLoaderProxy` loaders keyed by exact `targetElementSelector`.
+    internal func renderPlacementPage(
+        layoutPage: LayoutPageExecutePayload,
+        startDate: Date,
+        executeId: String,
+        attributes: [String: String],
+        config: RoktConfig,
+        layoutLoaders: [String: LayoutLoader]?,
+        eventHandler: @escaping (RoktEvent) -> Void
+    ) {
+        registerStoreExecuteState(executeId, attributes: attributes)
+        setEventHandler(eventHandler, for: executeId)
+        let uxHelper = RoktUX()
+        initialStateBag(uxHelper: uxHelper, selectionId: executeId, onRoktEvent: eventHandler)
+        let optionalLoaders: [String: LayoutLoader?]? = layoutLoaders?.mapValues { $0 }
+        uxHelper.loadLayout(
+            startDate: startDate,
+            pageModel: layoutPage.pageModel,
+            layoutPluginViewStates: layoutPage.cacheProperties?.pluginViewStates,
+            layoutLoaders: optionalLoaders,
+            config: config.getUXConfig(),
+            onEmbeddedSizeChange: { [weak self] selectedPlacementName, widgetHeight in
+                guard let self, self.isStoreExecute(executeId) else { return }
+                self.callOnEmbeddedSizeChange(
+                    executeId,
+                    selectedPlacementName: selectedPlacementName,
+                    widgetHeight: widgetHeight
+                )
+            },
+            onRoktUXEvent: { [weak self] uxEvent in
+                self?.handleStoreRoktUXEvent(executeId, uxEvent: uxEvent)
+            },
+            onRoktPlatformEvent: { [weak self] payload in
+                self?.handleStorePlatformEvent(
+                    executeId,
+                    payload: payload,
+                    cacheProperties: layoutPage.cacheProperties
+                )
+            },
+            onPluginViewStateChange: { [weak self] pluginViewState in
+                guard let self, self.isStoreExecute(executeId) else { return }
+                layoutPage.cacheProperties?.onPluginViewStateChange?(pluginViewState)
+            }
+        )
     }
 
     internal func executeFailureHandler(_ error: Error,

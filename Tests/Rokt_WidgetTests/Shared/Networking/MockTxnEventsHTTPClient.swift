@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import Rokt_Widget
 
@@ -9,18 +10,51 @@ final class MockTxnEventsHTTPClient: HTTPClientAdapter {
         case transport(Error)
     }
 
-    var results: [Response] = []
-    private(set) var callCount = 0
-    private(set) var capturedHeaders: [RoktHTTPHeaders] = []
+    struct CapturedBatch {
+        let headers: RoktHTTPHeaders
+        let body: RoktHTTPParameters
+    }
+
+    private let lock = NSLock()
+    private var _results: [Response] = []
+    private var _callCount = 0
+    private var _capturedBatches: [CapturedBatch] = []
+    private var _capturedEventCounts: [Int] = []
+    private var _capturedRequestTimeouts: [TimeInterval?] = []
+    private var _updateTimeoutCallCount = 0
+
+    var results: [Response] {
+        get { lock.withLock { _results } }
+        set { lock.withLock { _results = newValue } }
+    }
+    var callCount: Int { lock.withLock { _callCount } }
+    var capturedHeaders: [RoktHTTPHeaders] { lock.withLock { _capturedBatches.map(\.headers) } }
     // Number of events in each request body, in the order requests were made.
-    private(set) var capturedEventCounts: [Int] = []
+    var capturedEventCounts: [Int] { lock.withLock { _capturedEventCounts } }
     // Full request bodies, so tests can assert on per-event fields such as `session_id`.
-    private(set) var capturedBodies: [RoktHTTPParameters] = []
-    private(set) var capturedRequestTimeouts: [TimeInterval?] = []
-    private(set) var updateTimeoutCallCount = 0
+    var capturedBodies: [RoktHTTPParameters] { lock.withLock { _capturedBatches.map(\.body) } }
+    var capturedRequestTimeouts: [TimeInterval?] { lock.withLock { _capturedRequestTimeouts } }
+    var updateTimeoutCallCount: Int { lock.withLock { _updateTimeoutCallCount } }
+
+    func capturedBatchesSnapshot() -> [CapturedBatch] {
+        lock.withLock { _capturedBatches }
+    }
+
+    func capturedEvent(
+        withInstanceId instanceId: String
+    ) -> (headers: RoktHTTPHeaders, event: [String: Any])? {
+        for batch in capturedBatchesSnapshot() {
+            guard let events = batch.body["events"] as? [[String: Any]],
+                  let matching = events.first(where: { ($0["instance_id"] as? String) == instanceId }) else {
+                continue
+            }
+            return (headers: batch.headers, event: matching)
+        }
+        return nil
+    }
 
     func updateTimeout(timeout: Double) {
-        updateTimeoutCallCount += 1
+        lock.withLock { _updateTimeoutCallCount += 1 }
     }
 
     @discardableResult
@@ -35,14 +69,16 @@ final class MockTxnEventsHTTPClient: HTTPClientAdapter {
         completionQueue: DispatchQueue,
         completionHandler: ((RoktHTTPRequestResult) -> Void)?
     ) -> URLRequest? {
-        capturedHeaders.append(headers ?? [:])
-        capturedEventCounts.append((parameters?["events"] as? [Any])?.count ?? 0)
-        capturedBodies.append(parameters ?? [:])
-        capturedRequestTimeouts.append(requestTimeout)
-        let response = results.isEmpty
-            ? .success(status: 202, data: Data(#"{ "event_ids": ["event-1"] }"#.utf8))
-            : results[min(callCount, results.count - 1)]
-        callCount += 1
+        let response: Response = lock.withLock {
+            _capturedBatches.append(CapturedBatch(headers: headers ?? [:], body: parameters ?? [:]))
+            _capturedEventCounts.append((parameters?["events"] as? [Any])?.count ?? 0)
+            _capturedRequestTimeouts.append(requestTimeout)
+            let chosen = _results.isEmpty
+                ? .success(status: 202, data: Data(#"{ "event_ids": ["event-1"] }"#.utf8))
+                : _results[min(_callCount, _results.count - 1)]
+            _callCount += 1
+            return chosen
+        }
 
         let url = URL(string: urlAddress) ?? URL(string: "https://apps.rokt.com")!
         let result: RoktHTTPRequestResult

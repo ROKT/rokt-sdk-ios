@@ -92,6 +92,7 @@
 		C1C0D10000000000000019E1 /* Environment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 258EDB1824062D59003202F5 /* Environment.swift */; };
 		C1C0D10000000000000020E1 /* Toast.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25226FF52A415C85006AFCF7 /* Toast.swift */; };
 		C1C0D10000000000000021E1 /* RoktCell.swift in Sources */ = {isa = PBXBuildFile; fileRef = 250B2B06236AF2430020A450 /* RoktCell.swift */; };
+		C1C0D10000000000000022E1 /* RoktPageScopeAnchorModalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1C0D10000000000000023E1 /* RoktPageScopeAnchorModalTests.swift */; };
 		607FACD81AFB9204008FA782 /* CartViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 607FACD71AFB9204008FA782 /* CartViewController.swift */; };
 		607FACDB1AFB9204008FA782 /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 607FACD91AFB9204008FA782 /* Main.storyboard */; };
 		607FACDD1AFB9204008FA782 /* Images.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 607FACDC1AFB9204008FA782 /* Images.xcassets */; };
@@ -213,6 +214,7 @@
 		C1C0D10000000000000002E1 /* ShoppableAdsDemoViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShoppableAdsDemoViewController.swift; sourceTree = "<group>"; };
 		C1C0D10000000000000007E1 /* ShoppableAdsDefaults.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ShoppableAdsDefaults.swift; path = model/ShoppableAdsDefaults.swift; sourceTree = "<group>"; };
 		C1C0D10000000000000008E1 /* ShoppableAdsDemoTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShoppableAdsDemoTests.swift; sourceTree = "<group>"; };
+		C1C0D10000000000000023E1 /* RoktPageScopeAnchorModalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoktPageScopeAnchorModalTests.swift; sourceTree = "<group>"; };
 		607FACD71AFB9204008FA782 /* CartViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CartViewController.swift; sourceTree = "<group>"; };
 		607FACDA1AFB9204008FA782 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/Main.storyboard; sourceTree = "<group>"; };
 		607FACDC1AFB9204008FA782 /* Images.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Images.xcassets; sourceTree = "<group>"; };
@@ -397,6 +399,7 @@
 				2534233C231F2C2900463C74 /* NetworkMock */,
 				4F7DEE35212DBBAF007DABC4 /* UnitTests.swift */,
 				C1C0D10000000000000008E1 /* ShoppableAdsDemoTests.swift */,
+				C1C0D10000000000000023E1 /* RoktPageScopeAnchorModalTests.swift */,
 				2536C0C029D29D0A00AABC4F /* ValidLayoutBottomSheetTests.swift */,
 				252120F02A4AB1720087B6F9 /* ValidLayoutOverlayTests.swift */,
 				250CF2472A4BB88B00C6FDE7 /* ValidLayoutEmbedded.swift */,
@@ -746,6 +749,7 @@
 				C1C0D10000000000000013E1 /* ShoppableAdsDemoViewController.swift in Sources */,
 				C1C0D10000000000000014E1 /* ShoppableAdsDefaults.swift in Sources */,
 				C1C0D10000000000000009E1 /* ShoppableAdsDemoTests.swift in Sources */,
+				C1C0D10000000000000022E1 /* RoktPageScopeAnchorModalTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

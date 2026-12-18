@@ -130,9 +130,21 @@ class PlatformEventProcessor {
             RealTimeEventManager.shared.markEventsAsTriggered(
                 triggeredEvents: events.map { Self.realTimeTrigger(from: $0) }
             )
-            Rokt.shared.roktImplementation.dispatchTxnEvents(
-                events.map { Self.txnEvent(from: $0) }
-            )
+            var sessionOrder: [String] = []
+            var eventsBySession: [String: [TxnEvent]] = [:]
+            for event in events {
+                if eventsBySession[event.sessionId] == nil {
+                    sessionOrder.append(event.sessionId)
+                }
+                eventsBySession[event.sessionId, default: []].append(Self.txnEvent(from: event))
+            }
+            for sessionId in sessionOrder {
+                guard let batch = eventsBySession[sessionId], !batch.isEmpty else { continue }
+                Rokt.shared.roktImplementation.dispatchTxnEvents(
+                    batch,
+                    sourceSessionId: sessionId.isEmpty ? nil : sessionId
+                )
+            }
         }
 
         guard !nonDiagnosticEvents.isEmpty else { return }

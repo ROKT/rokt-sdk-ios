@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import SwiftUI
+import UIKit
 internal import RoktUXHelper
 
 internal protocol DeferredLayoutPresentationObserving: AnyObject {
@@ -19,10 +20,16 @@ class RoktLayoutViewModel: ObservableObject {
 
     private let identifier: String
     internal let location: String
+    internal let usesPlacementStore: Bool
+    private let slotId = UUID().uuidString
     private let config: RoktConfig?
     private let placementOptions: RoktPlacementOptions?
     private var onRoktEvent: ((RoktEvent) -> Void)?
     private let usesDeferredPreparation: Bool
+    private var currentAttributes: [String: String]
+    private var pageScopeId: String?
+    private var isAnchorVisible = false
+    private var isAttachedToStore = false
     private var preparedAttributes: [String: String]?
     private var isTriggeredProvider: (() -> Bool)?
     private var isMounted = false
@@ -43,11 +50,14 @@ class RoktLayoutViewModel: ObservableObject {
         attributes: [String: String],
         config: RoktConfig?,
         placementOptions: RoktPlacementOptions?,
-        onRoktEvent: ((RoktEvent) -> Void)?
+        onRoktEvent: ((RoktEvent) -> Void)?,
+        usesPlacementStore: Bool = false
     ) {
         self.identifier = identifier
         self.location = location
+        self.usesPlacementStore = usesPlacementStore
         usesDeferredPreparation = false
+        currentAttributes = attributes
         preparedAttributes = attributes
         self.config = config
         self.placementOptions = placementOptions
@@ -63,7 +73,9 @@ class RoktLayoutViewModel: ObservableObject {
     ) {
         self.identifier = identifier
         self.location = location
+        usesPlacementStore = false
         usesDeferredPreparation = true
+        currentAttributes = [:]
         preparedAttributes = nil
         self.config = config
         self.placementOptions = placementOptions
@@ -87,13 +99,17 @@ class RoktLayoutViewModel: ObservableObject {
         isTriggered: @escaping () -> Bool,
         prepareAttributes: AttributePreparer?,
         invalidationToken: AnyHashable?,
-        onEvent: ((RoktEvent) -> Void)?
+        onEvent: ((RoktEvent) -> Void)?,
+        attributes: [String: String]? = nil
     ) {
         renderInputs = RenderInputs(
             isTriggered: isTriggered,
             prepareAttributes: prepareAttributes,
             invalidationToken: invalidationToken
         )
+        if usesPlacementStore, let attributes {
+            currentAttributes = attributes
+        }
         updateEventHandler(onEvent)
     }
 
@@ -101,11 +117,141 @@ class RoktLayoutViewModel: ObservableObject {
         onRoktEvent = onEvent
     }
 
+    func handlePageScopeResolved(_ scopeId: String, isTriggered: Bool) {
+        guard usesPlacementStore else { return }
+        let currentIdentifier = identifier
+        let currentSlotId = slotId
+        if let previousScopeId = pageScopeId, previousScopeId != scopeId {
+            let wasAttached = isAttachedToStore
+            isAttachedToStore = false
+            runOnMainActor {
+                let store = Rokt.shared.roktImplementation.placementPageStore
+                if wasAttached {
+                    store.detachSlot(
+                        pageScopeId: previousScopeId,
+                        identifier: currentIdentifier,
+                        slotId: currentSlotId
+                    )
+                }
+                store.endPageIfNoMountedSlots(pageScopeId: previousScopeId)
+            }
+        }
+        pageScopeId = scopeId
+        if isMounted {
+            attachToStoreIfReady(isTriggered: isTriggered)
+        } else if isAnchorVisible {
+            runOnMainActor {
+                Rokt.shared.roktImplementation.placementPageStore.setSlotVisibility(
+                    pageScopeId: scopeId,
+                    slotId: currentSlotId,
+                    isVisible: true
+                )
+            }
+        }
+    }
+
+    func handleHostControllerResolved(_ scopeId: String, hostController: UIViewController?) {
+        guard usesPlacementStore, let hostController else { return }
+        runOnMainActor {
+            Rokt.shared.roktImplementation.placementPageStore.registerHostController(
+                pageScopeId: scopeId,
+                hostController: hostController
+            )
+        }
+    }
+
+    func handleVisibilityChanged(_ isVisible: Bool) {
+        guard usesPlacementStore else { return }
+        isAnchorVisible = isVisible
+        guard let scopeId = pageScopeId else { return }
+        let currentSlotId = slotId
+        runOnMainActor {
+            Rokt.shared.roktImplementation.placementPageStore.setSlotVisibility(
+                pageScopeId: scopeId,
+                slotId: currentSlotId,
+                isVisible: isVisible
+            )
+        }
+    }
+
+    func handleEndPage(_ scopeId: String) {
+        guard usesPlacementStore else { return }
+        if pageScopeId == scopeId {
+            isAttachedToStore = false
+        }
+        runOnMainActor {
+            Rokt.shared.roktImplementation.placementPageStore.endPage(pageScopeId: scopeId)
+        }
+    }
+
+    func handleAttributesChange(_ attributes: [String: String]) {
+        currentAttributes = attributes
+        guard usesPlacementStore, let scopeId = pageScopeId, isAttachedToStore else { return }
+        let currentIdentifier = identifier
+        let currentSlotId = slotId
+        runOnMainActor {
+            Rokt.shared.roktImplementation.placementPageStore.updateSlotAttributes(
+                pageScopeId: scopeId,
+                identifier: currentIdentifier,
+                slotId: currentSlotId,
+                attributes: attributes
+            )
+        }
+    }
+
+    private func attachToStoreIfReady(isTriggered: Bool) {
+        guard usesPlacementStore, let scopeId = pageScopeId else { return }
+        isAttachedToStore = true
+        let currentSlotId = slotId
+        let anchorVisible = isAnchorVisible
+        let registration = PlacementSlotRegistration(
+            slotId: currentSlotId,
+            pageScopeId: scopeId,
+            identifier: identifier,
+            location: location,
+            attributes: currentAttributes,
+            config: config,
+            placementOptions: placementOptions,
+            onEvent: { [weak self] event in
+                self?.onRoktEvent?(event)
+            },
+            isTriggered: isTriggered,
+            target: self
+        )
+        runOnMainActor {
+            let store = Rokt.shared.roktImplementation.placementPageStore
+            // Attach first so any stricter per-call privacy attributes invalidate pending overlays
+            // before visibility can flush them.
+            store.attachSlot(registration)
+            if anchorVisible {
+                store.setSlotVisibility(pageScopeId: scopeId, slotId: currentSlotId, isVisible: true)
+            }
+        }
+    }
+
+    private func runOnMainActor(_ work: @MainActor @escaping () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                work()
+            }
+        } else {
+            Task { @MainActor in
+                work()
+            }
+        }
+    }
+
     func handleAppear(
         isTriggered: @escaping () -> Bool,
         prepareAttributes: AttributePreparer?,
         invalidationToken: AnyHashable? = nil
     ) {
+        if usesPlacementStore {
+            isMounted = true
+            isTriggeredProvider = isTriggered
+            attachToStoreIfReady(isTriggered: isTriggered())
+            return
+        }
         invalidateStaleSessionStateIfNeeded()
         isMounted = true
         isTriggeredProvider = isTriggered
@@ -127,6 +273,27 @@ class RoktLayoutViewModel: ObservableObject {
         prepareAttributes: AttributePreparer?,
         invalidationToken: AnyHashable? = nil
     ) {
+        if usesPlacementStore {
+            self.isTriggeredProvider = isTriggeredProvider
+            guard isMounted, let scopeId = pageScopeId else { return }
+            if !isAttachedToStore {
+                attachToStoreIfReady(isTriggered: isTriggered)
+                return
+            }
+            let attributesSnapshot = currentAttributes
+            let currentIdentifier = identifier
+            let currentSlotId = slotId
+            runOnMainActor {
+                Rokt.shared.roktImplementation.placementPageStore.triggerSlot(
+                    pageScopeId: scopeId,
+                    identifier: currentIdentifier,
+                    slotId: currentSlotId,
+                    isTriggered: isTriggered,
+                    attributes: attributesSnapshot
+                )
+            }
+            return
+        }
         invalidateStaleSessionStateIfNeeded()
         self.isTriggeredProvider = isTriggeredProvider
         let tokenChanged = usesDeferredPreparation && invalidationToken != lastInvalidationToken
@@ -195,6 +362,23 @@ class RoktLayoutViewModel: ObservableObject {
     }
 
     func handleDisappear() {
+        if usesPlacementStore {
+            isMounted = false
+            isTriggeredProvider = nil
+            if let scopeId = pageScopeId, isAttachedToStore {
+                isAttachedToStore = false
+                let currentIdentifier = identifier
+                let currentSlotId = slotId
+                runOnMainActor {
+                    Rokt.shared.roktImplementation.placementPageStore.detachSlot(
+                        pageScopeId: scopeId,
+                        identifier: currentIdentifier,
+                        slotId: currentSlotId
+                    )
+                }
+            }
+            return
+        }
         isMounted = false
         isPreparing = false
         executedForCurrentTrigger = false
@@ -438,6 +622,16 @@ class RoktLayoutViewModel: ObservableObject {
                 hasPendingBusyRetry = true
             }
         }
+    }
+}
+
+extension RoktLayoutViewModel: SlotRenderTarget {
+    internal func renderEmbeddedView(_ view: AnyView) {
+        state = .ready(view)
+    }
+
+    internal func clearEmbeddedView() {
+        state = .empty
     }
 }
 

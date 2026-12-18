@@ -40,6 +40,7 @@ public struct RoktLayoutDeferredAttributes {
 public struct RoktLayout: View {
     @Binding var sdkTriggered: Bool
     @StateObject private var viewModel: RoktLayoutViewModel
+    private let attributes: [String: String]
     private let prepareAttributes: RoktLayoutViewModel.AttributePreparer?
     private let invalidationToken: AnyHashable?
     private let onEvent: ((RoktEvent) -> Void)?
@@ -53,6 +54,7 @@ public struct RoktLayout: View {
         placementOptions: RoktPlacementOptions? = nil,
     ) {
         _sdkTriggered = sdkTriggered
+        self.attributes = attributes
         prepareAttributes = nil
         invalidationToken = nil
         onEvent = nil
@@ -63,7 +65,8 @@ public struct RoktLayout: View {
                 attributes: attributes,
                 config: config,
                 placementOptions: placementOptions,
-                onRoktEvent: nil
+                onRoktEvent: nil,
+                usesPlacementStore: true
             )
         )
     }
@@ -78,6 +81,7 @@ public struct RoktLayout: View {
         onEvent: ((RoktEvent) -> Void)? = nil
     ) {
         _sdkTriggered = sdkTriggered
+        self.attributes = attributes
         prepareAttributes = nil
         invalidationToken = nil
         self.onEvent = onEvent
@@ -88,7 +92,8 @@ public struct RoktLayout: View {
                 attributes: attributes,
                 config: config,
                 placementOptions: placementOptions,
-                onRoktEvent: onEvent
+                onRoktEvent: onEvent,
+                usesPlacementStore: true
             )
         )
     }
@@ -120,6 +125,7 @@ public struct RoktLayout: View {
         onEvent: ((RoktEvent) -> Void)? = nil
     ) {
         _sdkTriggered = sdkTriggered
+        attributes = [:]
         prepareAttributes = deferredAttributes.prepare
         invalidationToken = deferredAttributes.invalidationToken
         self.onEvent = onEvent
@@ -140,9 +146,10 @@ public struct RoktLayout: View {
             isTriggered: { binding.wrappedValue },
             prepareAttributes: prepareAttributes,
             invalidationToken: invalidationToken,
-            onEvent: onEvent
+            onEvent: onEvent,
+            attributes: attributes
         )
-        return VStack {
+        let base = VStack {
             switch viewModel.state {
             case .ready(let anyView):
                 anyView
@@ -177,6 +184,40 @@ public struct RoktLayout: View {
         }
         .onDisappear {
             viewModel.handleDisappear()
+        }
+
+        return applyPlacementStoreModifiers(to: base)
+    }
+
+    @ViewBuilder
+    private func applyPlacementStoreModifiers<Content: View>(to base: Content) -> some View {
+        if viewModel.usesPlacementStore {
+            base
+                .onChange(of: attributes) { updatedAttributes in
+                    viewModel.handleAttributesChange(updatedAttributes)
+                }
+                .roktPageScopeAnchor(
+                    onScopeResolved: { scopeId in
+                        viewModel.handlePageScopeResolved(
+                            scopeId,
+                            isTriggered: _sdkTriggered.wrappedValue
+                        )
+                    },
+                    onHostControllerResolved: { scopeId, hostController in
+                        viewModel.handleHostControllerResolved(
+                            scopeId,
+                            hostController: hostController
+                        )
+                    },
+                    onVisibilityChanged: { isVisible in
+                        viewModel.handleVisibilityChanged(isVisible)
+                    },
+                    onEndPage: { scopeId in
+                        viewModel.handleEndPage(scopeId)
+                    }
+                )
+        } else {
+            base
         }
     }
 }

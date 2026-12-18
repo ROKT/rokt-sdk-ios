@@ -27,6 +27,7 @@ class MockRoktInternalImplementation: RoktInternalImplementation {
                                                   viewName: String? = nil,
                                                   attributes: [String: String],
                                                   cacheGeneration: String? = nil,
+                                                  config: RoktConfig? = nil,
                                                   privacyControl: RoktPrivacyControl? = nil) -> LayoutPageExecutePayload? {
         executingPageString = page
         executingLayoutPage = super.processLayoutPageExecutePayload(
@@ -35,6 +36,7 @@ class MockRoktInternalImplementation: RoktInternalImplementation {
             viewName: viewName,
             attributes: attributes,
             cacheGeneration: cacheGeneration,
+            config: config,
             privacyControl: privacyControl
         )
         return executingLayoutPage
