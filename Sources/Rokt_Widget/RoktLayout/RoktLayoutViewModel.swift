@@ -38,6 +38,10 @@ class RoktLayoutViewModel: ObservableObject {
     private var hasPendingBusyRetry = false
     private var preparationGeneration: UInt64 = 0
     private var deferredSessionGeneration: UInt64?
+    private var deferredPrivacyGeneration: UInt64?
+    private var acceptedSelectionSessionGeneration: UInt64?
+    private var acceptedSelectionPrivacyGeneration: UInt64?
+    private var invalidatedBySessionOrPrivacy = false
     private var lastInvalidationToken: AnyHashable?
     private var inFlightLoader: ScopedLayoutLoader?
     private var displayedLoader: ScopedLayoutLoader?
@@ -311,7 +315,7 @@ class RoktLayoutViewModel: ObservableObject {
             executedForCurrentTrigger = false
             hasPendingBusyRetry = false
             invalidatePreparedStateAndCloseDisplayedLayout()
-            guard isTriggeredProvider() else { return }
+            guard !invalidatedBySessionOrPrivacy, isTriggeredProvider() else { return }
             startPreparationIfNeeded(using: prepareAttributes)
             return
         }
@@ -343,6 +347,7 @@ class RoktLayoutViewModel: ObservableObject {
         executedForCurrentTrigger = false
         hasPendingBusyRetry = false
         invalidatePreparedStateAndCloseDisplayedLayout()
+        guard !invalidatedBySessionOrPrivacy else { return }
         // A token change never prepares while the trigger is false: the next rising edge prepares
         // with current inputs, so providers keep the trigger gate on side effects.
         guard isMounted, isTriggeredProvider() else { return }
@@ -353,6 +358,7 @@ class RoktLayoutViewModel: ObservableObject {
         isPreparing = false
         preparedAttributes = nil
         deferredSessionGeneration = nil
+        deferredPrivacyGeneration = nil
         inFlightLoader = nil
         preparationGeneration &+= 1
         if displayedLoader != nil {
@@ -389,6 +395,7 @@ class RoktLayoutViewModel: ObservableObject {
         if usesDeferredPreparation {
             preparedAttributes = nil
             deferredSessionGeneration = nil
+            deferredPrivacyGeneration = nil
             inFlightLoader = nil
             displayedLoader = nil
             closeEmbedded()
@@ -397,11 +404,27 @@ class RoktLayoutViewModel: ObservableObject {
 
     private func invalidateStaleSessionStateIfNeeded() {
         guard usesDeferredPreparation else { return }
-        let currentSessionGeneration = Rokt.shared.roktImplementation.sessionGeneration
+        let implementation = Rokt.shared.roktImplementation
+        let currentSessionGeneration = implementation.sessionGeneration
+        let currentPrivacyGeneration = implementation.privacyGeneration
+        let acceptedSessionStale = acceptedSelectionSessionGeneration.map { $0 != currentSessionGeneration } ?? false
+        let acceptedPrivacyStale = acceptedSelectionPrivacyGeneration.map { $0 != currentPrivacyGeneration } ?? false
+        if acceptedSessionStale || acceptedPrivacyStale {
+            invalidatedBySessionOrPrivacy = true
+        }
         let preparedSessionStale = deferredSessionGeneration.map { $0 != currentSessionGeneration } ?? false
         let displayedSessionStale = displayedLoader.map { $0.sessionGeneration != currentSessionGeneration } ?? false
-        guard preparedSessionStale || displayedSessionStale else {
+        let preparedPrivacyStale = deferredPrivacyGeneration.map { $0 != currentPrivacyGeneration } ?? false
+        let displayedPrivacyStale = displayedLoader.map { $0.privacyGeneration != currentPrivacyGeneration } ?? false
+        guard invalidatedBySessionOrPrivacy
+            || preparedSessionStale
+            || displayedSessionStale
+            || preparedPrivacyStale
+            || displayedPrivacyStale else {
             return
+        }
+        if displayedLoader != nil {
+            invalidatedBySessionOrPrivacy = true
         }
         isPreparing = false
         preparedAttributes = nil
@@ -414,16 +437,20 @@ class RoktLayoutViewModel: ObservableObject {
             closeEmbedded()
         }
         deferredSessionGeneration = nil
+        deferredPrivacyGeneration = nil
     }
 
     private func startPreparationIfNeeded(using prepareAttributes: AttributePreparer?) {
         invalidateStaleSessionStateIfNeeded()
-        guard !isPreparing, let prepareAttributes else { return }
+        guard !invalidatedBySessionOrPrivacy, !isPreparing, let prepareAttributes else { return }
         isPreparing = true
         preparationGeneration &+= 1
         let generation = preparationGeneration
-        let sessionGeneration = Rokt.shared.roktImplementation.sessionGeneration
+        let implementation = Rokt.shared.roktImplementation
+        let sessionGeneration = implementation.sessionGeneration
+        let privacyGeneration = implementation.privacyGeneration
         deferredSessionGeneration = sessionGeneration
+        deferredPrivacyGeneration = privacyGeneration
         let eventHandler = onRoktEvent
         prepareAttributes { [weak self] attributes in
             if Thread.isMainThread {
@@ -431,6 +458,7 @@ class RoktLayoutViewModel: ObservableObject {
                     attributes,
                     generation: generation,
                     sessionGeneration: sessionGeneration,
+                    privacyGeneration: privacyGeneration,
                     eventHandler: eventHandler
                 )
             } else {
@@ -439,6 +467,7 @@ class RoktLayoutViewModel: ObservableObject {
                         attributes,
                         generation: generation,
                         sessionGeneration: sessionGeneration,
+                        privacyGeneration: privacyGeneration,
                         eventHandler: eventHandler
                     )
                 }
@@ -450,20 +479,35 @@ class RoktLayoutViewModel: ObservableObject {
         _ attributes: [String: String]?,
         generation: UInt64,
         sessionGeneration: UInt64,
+        privacyGeneration: UInt64,
         eventHandler: ((RoktEvent) -> Void)?
     ) {
         guard isMounted, isPreparing, generation == preparationGeneration else { return }
         isPreparing = false
-        guard sessionGeneration == Rokt.shared.roktImplementation.sessionGeneration else {
+        let implementation = Rokt.shared.roktImplementation
+        guard sessionGeneration == implementation.sessionGeneration,
+              privacyGeneration == implementation.privacyGeneration else {
+            let acceptedSessionStale = acceptedSelectionSessionGeneration.map {
+                $0 != implementation.sessionGeneration
+            } ?? false
+            let acceptedPrivacyStale = acceptedSelectionPrivacyGeneration.map {
+                $0 != implementation.privacyGeneration
+            } ?? false
+            if acceptedSessionStale || acceptedPrivacyStale || displayedLoader != nil {
+                invalidatedBySessionOrPrivacy = true
+            }
             deferredSessionGeneration = nil
+            deferredPrivacyGeneration = nil
             return
         }
         guard let attributes else {
             deferredSessionGeneration = nil
+            deferredPrivacyGeneration = nil
             return
         }
         preparedAttributes = attributes
         deferredSessionGeneration = sessionGeneration
+        deferredPrivacyGeneration = privacyGeneration
         if isTriggeredProvider?() == true, !executedForCurrentTrigger {
             // The execution a preparation produces reports to the callback captured when it started.
             execute(with: attributes, sessionGeneration: sessionGeneration, eventHandler: eventHandler)
@@ -474,11 +518,18 @@ class RoktLayoutViewModel: ObservableObject {
         private weak var owner: RoktLayoutViewModel?
         let generation: UInt64
         let sessionGeneration: UInt64
+        let privacyGeneration: UInt64
 
-        init(owner: RoktLayoutViewModel, generation: UInt64, sessionGeneration: UInt64) {
+        init(
+            owner: RoktLayoutViewModel,
+            generation: UInt64,
+            sessionGeneration: UInt64,
+            privacyGeneration: UInt64
+        ) {
             self.owner = owner
             self.generation = generation
             self.sessionGeneration = sessionGeneration
+            self.privacyGeneration = privacyGeneration
         }
 
         func canAcceptPresentation() -> Bool {
@@ -512,9 +563,11 @@ class RoktLayoutViewModel: ObservableObject {
     }
 
     private func canAcceptLoad(from loader: ScopedLayoutLoader) -> Bool {
-        isMounted && !isPreparing && preparedAttributes != nil &&
+        let implementation = Rokt.shared.roktImplementation
+        return isMounted && !isPreparing && preparedAttributes != nil &&
             preparationGeneration == loader.generation &&
-            loader.sessionGeneration == Rokt.shared.roktImplementation.sessionGeneration &&
+            loader.sessionGeneration == implementation.sessionGeneration &&
+            loader.privacyGeneration == implementation.privacyGeneration &&
             inFlightLoader === loader
     }
 
@@ -576,16 +629,24 @@ class RoktLayoutViewModel: ObservableObject {
         eventHandler: ((RoktEvent) -> Void)?
     ) {
         if usesDeferredPreparation {
+            let implementation = Rokt.shared.roktImplementation
             guard let sessionGeneration,
-                  sessionGeneration == Rokt.shared.roktImplementation.sessionGeneration else {
+                  sessionGeneration == implementation.sessionGeneration,
+                  deferredPrivacyGeneration == implementation.privacyGeneration else {
                 invalidateStaleSessionStateIfNeeded()
                 return
             }
         }
         let generation = preparationGeneration
         let deferredSession = usesDeferredPreparation ? sessionGeneration : nil
+        let privacyGeneration = deferredPrivacyGeneration ?? Rokt.shared.roktImplementation.privacyGeneration
         let scopedLoader = deferredSession.map {
-            ScopedLayoutLoader(owner: self, generation: generation, sessionGeneration: $0)
+            ScopedLayoutLoader(
+                owner: self,
+                generation: generation,
+                sessionGeneration: $0,
+                privacyGeneration: privacyGeneration
+            )
         }
         let loader: LayoutLoader = scopedLoader ?? self
         let previousInFlightLoader = inFlightLoader
@@ -614,6 +675,10 @@ class RoktLayoutViewModel: ObservableObject {
             expectedSessionGeneration: deferredSession
         )
         if accepted {
+            if usesDeferredPreparation {
+                acceptedSelectionSessionGeneration = sessionGeneration
+                acceptedSelectionPrivacyGeneration = privacyGeneration
+            }
             executedForCurrentTrigger = true
             hasPendingBusyRetry = false
         } else if let scopedLoader, inFlightLoader === scopedLoader {

@@ -905,6 +905,18 @@ class RoktInternalImplementation {
         }
     }
 
+    private func notifyPlacementPageStoreReinitialization() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                _placementPageStore?.invalidateActiveEntriesForReinitialization()
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?._placementPageStore?.invalidateActiveEntriesForReinitialization()
+            }
+        }
+    }
+
     internal func effectiveCacheAttributes(
         for attributes: [String: String],
         privacyControl: RoktPrivacyControl?,
@@ -1829,9 +1841,9 @@ class RoktInternalImplementation {
         isInitFailedForFont = false
         FontManager.resetFontRecoveryState()
         FontManager.resetDiskPressureState()
+        notifyPlacementPageStoreReinitialization()
         stateManager = StateBagManager()
         clearRetainedExecutionCallbacks()
-        notifyPlacementPageStoreInvalidation()
 
         // Resolves device-local attributes (e.g. Apple Pay capability) that must not be
         // computed inline on selectPlacements' caller. Independent of API init succeeding.

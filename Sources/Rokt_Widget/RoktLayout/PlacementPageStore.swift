@@ -250,11 +250,18 @@ internal final class PlacementPageStore {
         var remainingIdentifiers: [String?]
     }
 
+    private struct FailedState {
+        let reason: FailureReason
+        let sessionGeneration: UInt64
+        let privacyGeneration: UInt64
+        let requestPrivacyControl: RoktPrivacyControl?
+    }
+
     private enum EntryState {
         case idle
         case loading(LoadingState)
         case ready(ReadyState)
-        case failed(FailureReason)
+        case failed(FailedState)
         case invalidated
         case ended
     }
@@ -276,6 +283,7 @@ internal final class PlacementPageStore {
 
     private weak var implementation: RoktInternalImplementation?
     private var entries: [PlacementPageKey: PageEntry] = [:]
+    private var invalidatedScopes: Set<String> = []
     private var visibleSlotsByScope: [String: Set<String>] = [:]
     private var hostControllersByScope: [String: WeakHostBox] = [:]
     private var pendingOverlayPollTasks: [String: Task<Void, Never>] = [:]
@@ -354,20 +362,26 @@ internal final class PlacementPageStore {
                 startSelection(for: key, entry: entry, triggerSlot: slot)
             }
         case .loading:
-            break
+            if !validateActiveGenerations(for: key, entry: entry) {
+                registration.target.clearEmbeddedView()
+            }
         case .ready:
             if !validateActiveGenerations(for: key, entry: entry) {
                 registration.target.clearEmbeddedView()
                 return
             }
             bindMountedSlot(slot, in: entry, identifier: registration.identifier)
-        case .failed(.transient), .invalidated:
+        case .failed(let failed) where failed.reason == .transient:
+            if !validateActiveGenerations(for: key, entry: entry) {
+                registration.target.clearEmbeddedView()
+                return
+            }
             if registration.isTriggered {
                 startSelection(for: key, entry: entry, triggerSlot: slot)
             } else {
                 registration.target.clearEmbeddedView()
             }
-        case .failed(.noOffers), .ended:
+        case .failed, .invalidated, .ended:
             registration.target.clearEmbeddedView()
         }
     }
@@ -408,17 +422,25 @@ internal final class PlacementPageStore {
         guard isTriggered else { return }
 
         switch entry.state {
-        case .idle, .failed(.transient), .invalidated:
+        case .idle:
+            startSelection(for: key, entry: entry, triggerSlot: slot)
+        case .failed(let failed) where failed.reason == .transient:
+            if !validateActiveGenerations(for: key, entry: entry) {
+                slot.target?.clearEmbeddedView()
+                return
+            }
             startSelection(for: key, entry: entry, triggerSlot: slot)
         case .loading:
-            break
+            if !validateActiveGenerations(for: key, entry: entry) {
+                slot.target?.clearEmbeddedView()
+            }
         case .ready:
             if !validateActiveGenerations(for: key, entry: entry) {
                 slot.target?.clearEmbeddedView()
                 return
             }
             bindMountedSlot(slot, in: entry, identifier: identifier)
-        case .failed(.noOffers), .ended:
+        case .failed, .invalidated, .ended:
             slot.target?.clearEmbeddedView()
         }
     }
@@ -508,6 +530,7 @@ internal final class PlacementPageStore {
 
     internal func endPage(pageScopeId: String) {
         cancelPendingOverlayUncoverWatch(for: pageScopeId)
+        invalidatedScopes.remove(pageScopeId)
         visibleSlotsByScope.removeValue(forKey: pageScopeId)
         hostControllersByScope.removeValue(forKey: pageScopeId)
         let matchingKeys = entries.keys.filter { $0.pageScopeId == pageScopeId }
@@ -538,17 +561,98 @@ internal final class PlacementPageStore {
                 implementation?.deliverEventToViewListeners(viewName: key.identifier, roktEvent: hideEvent)
             }
         }
+        invalidatedScopes.remove(pageScopeId)
     }
 
     internal func invalidateAllForSessionOrPrivacyChange() {
+        for key in Array(entries.keys) {
+            guard let entry = entries[key], shouldInvalidateEntryForCurrentGenerations(entry) else {
+                continue
+            }
+            invalidateEntry(key: key, entry: entry, clearCache: false, cancelWatchIfIdle: false)
+        }
+        for key in Array(entries.keys) {
+            guard invalidatedScopes.contains(key.pageScopeId),
+                  let entry = entries[key] else {
+                continue
+            }
+            switch entry.state {
+            case .idle:
+                entry.state = .invalidated
+                for slot in entry.mountedSlots.values {
+                    slot.target?.clearEmbeddedView()
+                }
+            case .loading, .ready, .failed:
+                invalidateEntry(key: key, entry: entry, clearCache: false, cancelWatchIfIdle: false)
+            case .invalidated, .ended:
+                break
+            }
+        }
+        for pageScopeId in Array(pendingOverlayPollTasks.keys) where !hasPendingOverlayInScope(pageScopeId) {
+            cancelPendingOverlayUncoverWatch(for: pageScopeId)
+        }
+    }
+
+    internal func invalidateActiveEntriesForReinitialization() {
+        invalidateAllForSessionOrPrivacyChange()
+        var targets: [(PlacementPageKey, String)] = []
         for (key, entry) in entries {
-            invalidateEntry(key: key, entry: entry, clearCache: false)
+            switch entry.state {
+            case .loading(let loading):
+                targets.append((key, loading.selectionId))
+            case .ready(var ready):
+                ready.pendingOverlayPayload = nil
+                entry.state = .ready(ready)
+                targets.append((key, ready.selectionId))
+            case .idle, .failed, .invalidated, .ended:
+                break
+            }
+        }
+        for (key, selectionId) in targets {
+            guard let entry = entries[key], isSelectionActive(selectionId, in: entry) else {
+                continue
+            }
+            if invalidatedScopes.contains(key.pageScopeId) || shouldInvalidateEntryForCurrentGenerations(entry) {
+                invalidateAllForSessionOrPrivacyChange()
+                continue
+            }
+            invalidateEntry(
+                key: key,
+                entry: entry,
+                clearCache: false,
+                cancelWatchIfIdle: false,
+                markScopeInvalidated: false,
+                terminal: false
+            )
+        }
+        for pageScopeId in Array(pendingOverlayPollTasks.keys) where !hasPendingOverlayInScope(pageScopeId) {
+            cancelPendingOverlayUncoverWatch(for: pageScopeId)
+        }
+    }
+
+    private func shouldInvalidateEntryForCurrentGenerations(_ entry: PageEntry) -> Bool {
+        guard let implementation else { return true }
+        switch entry.state {
+        case .loading(let loading):
+            return loading.sessionGeneration != implementation.sessionGeneration
+                || loading.privacyGeneration != implementation.privacyGeneration
+                || implementation.isPrivacyControlStricter(than: loading.requestPrivacyControl)
+        case .ready(let ready):
+            return ready.sessionGeneration != implementation.sessionGeneration
+                || ready.privacyGeneration != implementation.privacyGeneration
+                || implementation.isPrivacyControlStricter(than: ready.requestPrivacyControl)
+        case .failed(let failed):
+            return failed.sessionGeneration != implementation.sessionGeneration
+                || failed.privacyGeneration != implementation.privacyGeneration
+                || implementation.isPrivacyControlStricter(than: failed.requestPrivacyControl)
+        case .idle, .invalidated, .ended:
+            return false
         }
     }
 
     internal func reopenNoOffersEntriesForPrivacyRelaxation() {
         for (_, entry) in entries {
-            if case .failed(.noOffers) = entry.state {
+            if case .failed(let failed) = entry.state, failed.reason == .noOffers {
                 entry.state = .idle
             }
         }
@@ -559,6 +663,9 @@ internal final class PlacementPageStore {
             return existing
         }
         let created = PageEntry()
+        if invalidatedScopes.contains(key.pageScopeId) {
+            created.state = .invalidated
+        }
         entries[key] = created
         return created
     }
@@ -628,7 +735,8 @@ internal final class PlacementPageStore {
         for key: PlacementPageKey,
         selectionId: String
     ) -> Bool {
-        guard let implementation,
+        guard !invalidatedScopes.contains(key.pageScopeId),
+              let implementation,
               let entry = entries[key],
               case .loading(let loading) = entry.state,
               loading.selectionId == selectionId else {
@@ -644,6 +752,11 @@ internal final class PlacementPageStore {
         entry: PageEntry,
         triggerSlot: MountedSlot
     ) {
+        if invalidatedScopes.contains(key.pageScopeId) {
+            entry.state = .invalidated
+            triggerSlot.target?.clearEmbeddedView()
+            return
+        }
         guard let implementation else { return }
 
         let selectionId = UUID().uuidString
@@ -743,7 +856,8 @@ internal final class PlacementPageStore {
             return
         }
 
-        guard loading.sessionGeneration == implementation.sessionGeneration,
+        guard !invalidatedScopes.contains(key.pageScopeId),
+              loading.sessionGeneration == implementation.sessionGeneration,
               loading.privacyGeneration == implementation.privacyGeneration,
               !implementation.isPrivacyControlStricter(than: loading.requestPrivacyControl) else {
             invalidateEntry(key: key, entry: entry, clearCache: false)
@@ -760,20 +874,41 @@ internal final class PlacementPageStore {
             if emitFailureEvent {
                 eventHandler(RoktEvent.PlacementFailure(identifier: nil))
             }
-            entry.state = .failed(reason)
+            if isSelectionActive(selectionId, in: entry) {
+                entry.state = .failed(FailedState(
+                    reason: reason,
+                    sessionGeneration: loading.sessionGeneration,
+                    privacyGeneration: loading.privacyGeneration,
+                    requestPrivacyControl: loading.requestPrivacyControl
+                ))
+            }
             implementation.cleanupStoreExecuteState(for: selectionId)
         case .success(let rawJson, let existingCacheGeneration, let isCacheHit):
             guard let inspection = PlacementResponseInspector.inspect(rawJson) else {
                 eventHandler(RoktEvent.HideLoadingIndicator())
                 eventHandler(RoktEvent.PlacementFailure(identifier: nil))
-                entry.state = .failed(.transient)
+                if isSelectionActive(selectionId, in: entry) {
+                    entry.state = .failed(FailedState(
+                        reason: .transient,
+                        sessionGeneration: loading.sessionGeneration,
+                        privacyGeneration: loading.privacyGeneration,
+                        requestPrivacyControl: loading.requestPrivacyControl
+                    ))
+                }
                 implementation.cleanupStoreExecuteState(for: selectionId)
                 return
             }
             guard !inspection.embeddedPlugins.isEmpty || !inspection.overlayPlugins.isEmpty else {
                 eventHandler(RoktEvent.HideLoadingIndicator())
                 eventHandler(RoktEvent.PlacementFailure(identifier: nil))
-                entry.state = .failed(.noOffers)
+                if isSelectionActive(selectionId, in: entry) {
+                    entry.state = .failed(FailedState(
+                        reason: .noOffers,
+                        sessionGeneration: loading.sessionGeneration,
+                        privacyGeneration: loading.privacyGeneration,
+                        requestPrivacyControl: loading.requestPrivacyControl
+                    ))
+                }
                 implementation.cleanupStoreExecuteState(for: selectionId)
                 return
             }
@@ -925,7 +1060,14 @@ internal final class PlacementPageStore {
             guard parsedEmbeddedPayload != nil || pendingOverlayPayload != nil else {
                 eventHandler(RoktEvent.HideLoadingIndicator())
                 eventHandler(RoktEvent.PlacementFailure(identifier: nil))
-                entry.state = .failed(.transient)
+                if isSelectionActive(selectionId, in: entry) {
+                    entry.state = .failed(FailedState(
+                        reason: .transient,
+                        sessionGeneration: loading.sessionGeneration,
+                        privacyGeneration: loading.privacyGeneration,
+                        requestPrivacyControl: loading.requestPrivacyControl
+                    ))
+                }
                 implementation.cleanupStoreExecuteState(for: selectionId)
                 return
             }
@@ -1005,6 +1147,10 @@ internal final class PlacementPageStore {
     }
 
     private func flushPendingOverlaysIfVisible(for pageScopeId: String) {
+        if invalidatedScopes.contains(pageScopeId) {
+            cancelPendingOverlayUncoverWatch(for: pageScopeId)
+            return
+        }
         guard let implementation else { return }
         let matchingKeys = entries.keys.filter { $0.pageScopeId == pageScopeId }
         for key in matchingKeys {
@@ -1165,6 +1311,10 @@ internal final class PlacementPageStore {
 
     private func validateActiveGenerations(for key: PlacementPageKey, entry: PageEntry) -> Bool {
         guard let implementation else { return false }
+        if invalidatedScopes.contains(key.pageScopeId) {
+            invalidateEntry(key: key, entry: entry, clearCache: false)
+            return false
+        }
         switch entry.state {
         case .loading(let loading):
             let valid = loading.sessionGeneration == implementation.sessionGeneration
@@ -1182,7 +1332,15 @@ internal final class PlacementPageStore {
                 invalidateEntry(key: key, entry: entry, clearCache: false)
             }
             return valid
-        case .idle, .failed:
+        case .failed(let failed):
+            let valid = failed.sessionGeneration == implementation.sessionGeneration
+                && failed.privacyGeneration == implementation.privacyGeneration
+                && !implementation.isPrivacyControlStricter(than: failed.requestPrivacyControl)
+            if !valid {
+                invalidateEntry(key: key, entry: entry, clearCache: false)
+            }
+            return valid
+        case .idle:
             return true
         case .invalidated, .ended:
             return false
@@ -1203,12 +1361,14 @@ internal final class PlacementPageStore {
         switch entry.state {
         case .loading(let loading):
             if loading.effectivePrivacy.isStricter(slotPrivacy) {
-                invalidateEntry(key: key, entry: entry, clearCache: true)
+                let markScope = implementation.isPrivacyControlStricter(than: loading.requestPrivacyControl)
+                invalidateEntry(key: key, entry: entry, clearCache: true, markScopeInvalidated: markScope)
                 return true
             }
         case .ready(let ready):
             if ready.effectivePrivacy.isStricter(slotPrivacy) {
-                invalidateEntry(key: key, entry: entry, clearCache: true)
+                let markScope = implementation.isPrivacyControlStricter(than: ready.requestPrivacyControl)
+                invalidateEntry(key: key, entry: entry, clearCache: true, markScopeInvalidated: markScope)
                 return true
             }
         case .idle, .failed, .invalidated, .ended:
@@ -1217,7 +1377,14 @@ internal final class PlacementPageStore {
         return false
     }
 
-    private func invalidateEntry(key: PlacementPageKey, entry: PageEntry, clearCache: Bool) {
+    private func invalidateEntry(
+        key: PlacementPageKey,
+        entry: PageEntry,
+        clearCache: Bool,
+        cancelWatchIfIdle: Bool = true,
+        markScopeInvalidated: Bool = true,
+        terminal: Bool = true
+    ) {
         if clearCache {
             if let implementation {
                 implementation.clearExperienceCache()
@@ -1231,7 +1398,10 @@ internal final class PlacementPageStore {
             // clearSession() or setPrivacyControl() inside HideLoadingIndicator cannot recurse.
             let mountedTriggerOnEvent = entry.mountedSlots[loading.triggerSlotId]?.onEvent
                 ?? loading.triggerSlotOnEvent
-            entry.state = .invalidated
+            if markScopeInvalidated {
+                invalidatedScopes.insert(key.pageScopeId)
+            }
+            entry.state = terminal ? .invalidated : .idle
             implementation?.cleanupStoreExecuteState(for: loading.selectionId)
             for slot in entry.mountedSlots.values {
                 slot.target?.clearEmbeddedView()
@@ -1240,6 +1410,9 @@ internal final class PlacementPageStore {
             mountedTriggerOnEvent?(hideEvent)
             implementation?.deliverEventToViewListeners(viewName: key.identifier, roktEvent: hideEvent)
         case .ready(var ready):
+            if markScopeInvalidated {
+                invalidatedScopes.insert(key.pageScopeId)
+            }
             ready.pendingOverlayPayload = nil
             let selectionId = ready.selectionId
             let executeIds = ready.activeExecuteIds
@@ -1257,31 +1430,39 @@ internal final class PlacementPageStore {
                     eventHandler(RoktEvent.PlacementClosed(identifier: closeIdentifier))
                 }
             }
-            entry.state = .invalidated
+            if terminal {
+                switch entry.state {
+                case .ended:
+                    break
+                default:
+                    entry.state = .invalidated
+                }
+            } else if isSelectionActive(selectionId, in: entry) {
+                if invalidatedScopes.contains(key.pageScopeId) || shouldInvalidateEntryForCurrentGenerations(entry) {
+                    invalidatedScopes.insert(key.pageScopeId)
+                    entry.state = .invalidated
+                } else {
+                    entry.state = .idle
+                }
+            }
             for slot in entry.mountedSlots.values {
                 slot.target?.clearEmbeddedView()
             }
             for executeId in executeIds {
                 implementation?.cleanupStoreExecuteState(for: executeId)
             }
-        case .idle:
-            // Keep idle entries eligible for a fresh trigger after consent or session changes.
-            break
-        case .failed(.transient):
-            // Keep transient failures eligible for a fresh trigger after consent or session reset.
-            entry.state = .idle
+        case .failed:
+            if markScopeInvalidated {
+                invalidatedScopes.insert(key.pageScopeId)
+            }
+            entry.state = terminal ? .invalidated : .idle
             for slot in entry.mountedSlots.values {
                 slot.target?.clearEmbeddedView()
             }
-        case .failed(.noOffers):
-            entry.state = .invalidated
-            for slot in entry.mountedSlots.values {
-                slot.target?.clearEmbeddedView()
-            }
-        case .invalidated, .ended:
+        case .idle, .invalidated, .ended:
             break
         }
-        if !hasPendingOverlayInScope(key.pageScopeId) {
+        if cancelWatchIfIdle, !hasPendingOverlayInScope(key.pageScopeId) {
             cancelPendingOverlayUncoverWatch(for: key.pageScopeId)
         }
     }

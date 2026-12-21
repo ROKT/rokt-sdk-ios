@@ -24,7 +24,10 @@ public struct RoktLayoutDeferredAttributes {
     ///     any currently displayed embedded placement is closed immediately (an already-presented
     ///     overlay or bottom sheet stays up), and fresh attributes are prepared immediately if
     ///     `sdkTriggered` is `true`; otherwise `prepare` is not called until the next
-    ///     `false -> true` transition.
+    ///     `false -> true` transition. After a session reset or stricter privacy change once this
+    ///     view has started a selection, token changes close any displayed placement and do not
+    ///     prepare or select again on this view instance; create a new view instance (for example
+    ///     with `.id(token)`) to select again.
     ///   - prepare: Preparation closure invoked to produce placement attributes. Call its
     ///     completion handler with the prepared attributes dictionary, or `nil` if preparation
     ///     fails and should be retried on a later trigger.
@@ -110,8 +113,10 @@ public struct RoktLayout: View {
     ///   - location: The location name for an embedded placement.
     ///   - deferredAttributes: Deferred attribute provider invoked when the view mounts, and
     ///     re-invoked after an `invalidationToken` change immediately if `sdkTriggered` is `true`
-    ///     or on the next `false -> true` trigger transition. Completions arriving after the view
-    ///     unmounts or after an invalidation are ignored.
+    ///     or on the next `false -> true` trigger transition, unless a session reset or stricter
+    ///     privacy change has invalidated an active selection on this view (in which case the view
+    ///     stays empty until a new view instance is created, for example with `.id(token)`).
+    ///     Completions arriving after the view unmounts or after an invalidation are ignored.
     ///   - config: Optional Rokt configuration for this placement.
     ///   - placementOptions: Optional placement options containing timing data.
     ///   - onEvent: Optional callback invoked for placement events.

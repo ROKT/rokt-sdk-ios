@@ -10,6 +10,7 @@ import XCTest
 final class TestPlacementPageStore: XCTestCase {
     private struct PendingOffersRequest {
         let url: URL
+        let parameters: RoktHTTPParameters?
         let completionQueue: DispatchQueue
         let completionHandler: ((RoktHTTPRequestResult) -> Void)?
 
@@ -75,6 +76,7 @@ final class TestPlacementPageStore: XCTestCase {
             let url = URL(string: urlAddress) ?? URL(string: Environment.Prod.gatewayBaseURL)!
             let pending = PendingOffersRequest(
                 url: url,
+                parameters: parameters,
                 completionQueue: completionQueue,
                 completionHandler: completionHandler
             )
@@ -1034,13 +1036,27 @@ final class TestPlacementPageStore: XCTestCase {
         )
     }
 
-    func testFreshTriggerAfterClearSessionStartsNewSelection() throws {
+    func testClearSessionInvalidationIsTerminalAcrossRetriggerReattachLateSlotAndAttributeUpdate() throws {
         let httpClient = ControlledOffersHTTPClient()
         let impl = makeRealImplementation(httpClient: httpClient)
         let store = impl.placementPageStore
-        let fixture = try makeEmbeddedFixture(selectors: [(id: "p-retrigger", selector: "TopBanner")])
+        let fixture = try makeEmbeddedFixture(selectors: [
+            (id: "p-retrigger-top", selector: "TopBanner"),
+            (id: "p-retrigger-bottom", selector: "BottomCard")
+        ])
+
+        var postInvalidationShowLoadingCount = 0
+        var trackPostInvalidationEvents = false
+        for viewName in ["RetriggerView", "SiblingView"] {
+            impl.mapEvents(viewName: viewName) { event in
+                if trackPostInvalidationEvents, event is RoktEvent.ShowLoadingIndicator {
+                    postInvalidationShowLoadingCount += 1
+                }
+            }
+        }
 
         let target = RecordingSlotTarget()
+        let siblingTarget = RecordingSlotTarget()
         let req1Started = expectation(description: "First request started")
         httpClient.onRequestCount(1) { req1Started.fulfill() }
 
@@ -1057,15 +1073,37 @@ final class TestPlacementPageStore: XCTestCase {
             isTriggered: true,
             target: target
         ))
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "s2-mounted",
+            pageScopeId: "page-retrigger",
+            identifier: "RetriggerView",
+            location: "BottomCard",
+            attributes: [:],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: siblingTarget
+        ))
         wait(for: [req1Started], timeout: 5.0)
         httpClient.request(at: 0).complete(statusCode: 200, data: fixture)
-        waitForCondition { target.isRendered }
+        waitForCondition { target.isRendered && siblingTarget.isRendered }
+        XCTAssertTrue(target.isRendered)
+        XCTAssertTrue(siblingTarget.isRendered)
 
+        trackPostInvalidationEvents = true
         impl.clearSession()
         XCTAssertFalse(target.isRendered)
+        XCTAssertFalse(siblingTarget.isRendered)
 
-        let req2Started = expectation(description: "Second request after clearSession started")
-        httpClient.onRequestCount(2) { req2Started.fulfill() }
+        // false -> true re-trigger flips on both mounted slots must start no request.
+        store.triggerSlot(
+            pageScopeId: "page-retrigger",
+            identifier: "RetriggerView",
+            slotId: "s1",
+            isTriggered: false,
+            attributes: ["email": "new@example.com"]
+        )
         store.triggerSlot(
             pageScopeId: "page-retrigger",
             identifier: "RetriggerView",
@@ -1073,9 +1111,101 @@ final class TestPlacementPageStore: XCTestCase {
             isTriggered: true,
             attributes: ["email": "new@example.com"]
         )
+        store.triggerSlot(
+            pageScopeId: "page-retrigger",
+            identifier: "RetriggerView",
+            slotId: "s2-mounted",
+            isTriggered: false,
+            attributes: ["email": "new@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-retrigger",
+            identifier: "RetriggerView",
+            slotId: "s2-mounted",
+            isTriggered: true,
+            attributes: ["email": "new@example.com"]
+        )
+        store.updateSlotAttributes(
+            pageScopeId: "page-retrigger",
+            identifier: "RetriggerView",
+            slotId: "s1",
+            attributes: ["email": "updated@example.com"]
+        )
+
+        // Scroll-off and scroll-back re-attach on the invalidated screen must start no request.
+        store.detachSlot(pageScopeId: "page-retrigger", identifier: "RetriggerView", slotId: "s1")
+        let reattachedTarget = RecordingSlotTarget()
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "s1-reattached",
+            pageScopeId: "page-retrigger",
+            identifier: "RetriggerView",
+            location: "TopBanner",
+            attributes: ["email": "new@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: reattachedTarget
+        ))
+
+        // Late triggered slots on the same screen (same or sibling identifier) stay empty.
+        let lateSameIdTarget = RecordingSlotTarget()
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "s2-late",
+            pageScopeId: "page-retrigger",
+            identifier: "RetriggerView",
+            location: "TopBanner",
+            attributes: [:],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: lateSameIdTarget
+        ))
+        let lateSiblingTarget = RecordingSlotTarget()
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "s3-sibling",
+            pageScopeId: "page-retrigger",
+            identifier: "SiblingView",
+            location: "TopBanner",
+            attributes: [:],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: lateSiblingTarget
+        ))
+
+        XCTAssertEqual(postInvalidationShowLoadingCount, 0)
+        XCTAssertEqual(httpClient.requestCount, 1)
+        XCTAssertFalse(target.isRendered)
+        XCTAssertFalse(siblingTarget.isRendered)
+        XCTAssertFalse(reattachedTarget.isRendered)
+        XCTAssertFalse(lateSameIdTarget.isRendered)
+        XCTAssertFalse(lateSiblingTarget.isRendered)
+
+        // A new screen instance selects again.
+        trackPostInvalidationEvents = false
+        let newScreenTarget = RecordingSlotTarget()
+        let req2Started = expectation(description: "New screen instance request started")
+        httpClient.onRequestCount(2) { req2Started.fulfill() }
+        store.setSlotVisibility(pageScopeId: "page-retrigger-new", slotId: "s-new", isVisible: true)
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "s-new",
+            pageScopeId: "page-retrigger-new",
+            identifier: "RetriggerView",
+            location: "TopBanner",
+            attributes: ["email": "new@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: newScreenTarget
+        ))
         wait(for: [req2Started], timeout: 5.0)
         httpClient.request(at: 1).complete(statusCode: 200, data: fixture)
-        waitForCondition { target.isRendered }
+        waitForCondition { newScreenTarget.isRendered }
+        XCTAssertTrue(newScreenTarget.isRendered)
         XCTAssertEqual(httpClient.requestCount, 2)
     }
 
@@ -2657,5 +2787,784 @@ final class TestPlacementPageStore: XCTestCase {
             XCTAssertEqual(viewFailures, succeeded ? 0 : 1)
             XCTAssertEqual(slotOutcomes, 1)
         }
+    }
+
+    func testOptOutSetterInvalidationIsTerminalEvenAfterOptingBackInAndNewScreenHonoursActiveOptOut() throws {
+        let httpClient = ControlledOffersHTTPClient()
+        let impl = makeRealImplementation(httpClient: httpClient)
+        let store = impl.placementPageStore
+        let base = try baseRenderFixture()
+        let templatePlugins = try XCTUnwrap(base["plugins"] as? [[String: Any]])
+        let template = try XCTUnwrap(templatePlugins.first)
+        let embeddedTop = try makeEmbeddedPlugin(from: template, id: "p-optout-emb-top", selector: "TopBanner")
+        let embeddedBottom = try makeEmbeddedPlugin(from: template, id: "p-optout-emb-bottom", selector: "BottomCard")
+        let overlay = try makeBottomSheetPlugin(from: template, id: "p-optout-ov")
+        let mixedFixture = try encodeFixture(base: base, plugins: [embeddedTop, embeddedBottom, overlay])
+
+        var launchedOverlays: [PlacementPageKey] = []
+        store.onOverlayLaunchedForTesting = { key, _ in
+            launchedOverlays.append(key)
+        }
+
+        var postInvalidationShowLoadingCount = 0
+        var trackPostInvalidationEvents = false
+        impl.mapEvents(viewName: "OptOutTerminalView") { event in
+            if trackPostInvalidationEvents, event is RoktEvent.ShowLoadingIndicator {
+                postInvalidationShowLoadingCount += 1
+            }
+        }
+
+        let key = PlacementPageKey(pageScopeId: "page-optout-term", identifier: "OptOutTerminalView")
+        let target = RecordingSlotTarget()
+        let siblingTarget = RecordingSlotTarget()
+        let req1Started = expectation(description: "Initial request started")
+        httpClient.onRequestCount(1) { req1Started.fulfill() }
+
+        // Keep host covered so the overlay stays pending while both embedded slices render.
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "s1",
+            pageScopeId: "page-optout-term",
+            identifier: "OptOutTerminalView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: target
+        ))
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "s2-mounted",
+            pageScopeId: "page-optout-term",
+            identifier: "OptOutTerminalView",
+            location: "BottomCard",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: siblingTarget
+        ))
+        wait(for: [req1Started], timeout: 5.0)
+        httpClient.request(at: 0).complete(statusCode: 200, data: mixedFixture)
+        waitForCondition { target.isRendered && siblingTarget.isRendered && store.hasPendingOverlay(for: key) }
+        XCTAssertTrue(target.isRendered)
+        XCTAssertTrue(siblingTarget.isRendered)
+        XCTAssertTrue(store.hasPendingOverlay(for: key))
+
+        trackPostInvalidationEvents = true
+        impl.setPrivacyControl(RoktPrivacyControl(noTargeting: true))
+        XCTAssertFalse(target.isRendered)
+        XCTAssertFalse(siblingTarget.isRendered)
+        XCTAssertFalse(store.hasPendingOverlay(for: key))
+
+        // Making the host visible after invalidation must not launch the discarded pending overlay.
+        store.setSlotVisibility(pageScopeId: "page-optout-term", slotId: "s1", isVisible: true)
+        XCTAssertTrue(launchedOverlays.isEmpty)
+
+        // Opting back in must not revive the invalidated screen across re-trigger, sibling trigger, or re-attach.
+        impl.setPrivacyControl(RoktPrivacyControl(noTargeting: false))
+        store.triggerSlot(
+            pageScopeId: "page-optout-term",
+            identifier: "OptOutTerminalView",
+            slotId: "s1",
+            isTriggered: false,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-optout-term",
+            identifier: "OptOutTerminalView",
+            slotId: "s1",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-optout-term",
+            identifier: "OptOutTerminalView",
+            slotId: "s2-mounted",
+            isTriggered: false,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-optout-term",
+            identifier: "OptOutTerminalView",
+            slotId: "s2-mounted",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.detachSlot(pageScopeId: "page-optout-term", identifier: "OptOutTerminalView", slotId: "s1")
+        let reattached = RecordingSlotTarget()
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "s1-back",
+            pageScopeId: "page-optout-term",
+            identifier: "OptOutTerminalView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: reattached
+        ))
+        XCTAssertEqual(postInvalidationShowLoadingCount, 0)
+        XCTAssertEqual(httpClient.requestCount, 1)
+        XCTAssertFalse(siblingTarget.isRendered)
+        XCTAssertFalse(reattached.isRendered)
+        XCTAssertTrue(launchedOverlays.isEmpty)
+
+        // A new screen instance selects again and honours an active opt-out.
+        trackPostInvalidationEvents = false
+        impl.setPrivacyControl(RoktPrivacyControl(noTargeting: true))
+        let freshTarget = RecordingSlotTarget()
+        let req2Started = expectation(description: "New screen instance opted-out request started")
+        httpClient.onRequestCount(2) { req2Started.fulfill() }
+        store.setSlotVisibility(pageScopeId: "page-optout-fresh", slotId: "s-fresh", isVisible: true)
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "s-fresh",
+            pageScopeId: "page-optout-fresh",
+            identifier: "OptOutTerminalView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: freshTarget
+        ))
+        wait(for: [req2Started], timeout: 5.0)
+        XCTAssertEqual(httpClient.requestCount, 2)
+        let privacyControlParam = httpClient.request(at: 1).parameters?["privacy_control"] as? [String: Any]
+        XCTAssertEqual(privacyControlParam?["no_targeting"] as? Bool, true)
+    }
+
+    func testStricterPerCallPrivacyAttributeInvalidationIsTerminalAndCollapsesScrolledOffPlacements() throws {
+        let httpClient = ControlledOffersHTTPClient()
+        let impl = makeRealImplementation(httpClient: httpClient)
+        let store = impl.placementPageStore
+        let fixture = try makeEmbeddedFixture(selectors: [
+            (id: "p-top", selector: "TopBanner"),
+            (id: "p-bottom", selector: "BottomCard")
+        ])
+
+        var viewEvents: [RoktEvent] = []
+        impl.mapEvents(viewName: "PerCallPrivacyView") { event in
+            viewEvents.append(event)
+        }
+        var gpcEvents: [RoktEvent] = []
+        impl.mapEvents(viewName: "GpcPrivacyView") { event in
+            gpcEvents.append(event)
+        }
+
+        let topTarget = RecordingSlotTarget()
+        let bottomTarget = RecordingSlotTarget()
+        let req1Started = expectation(description: "Initial multi-slot request started")
+        httpClient.onRequestCount(1) { req1Started.fulfill() }
+
+        store.setSlotVisibility(pageScopeId: "page-percall-nt", slotId: "top", isVisible: true)
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "top",
+            pageScopeId: "page-percall-nt",
+            identifier: "PerCallPrivacyView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: topTarget
+        ))
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "bottom",
+            pageScopeId: "page-percall-nt",
+            identifier: "PerCallPrivacyView",
+            location: "BottomCard",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: bottomTarget
+        ))
+        wait(for: [req1Started], timeout: 5.0)
+        httpClient.request(at: 0).complete(statusCode: 200, data: fixture)
+        waitForCondition { topTarget.isRendered && bottomTarget.isRendered }
+        XCTAssertTrue(topTarget.isRendered)
+        XCTAssertTrue(bottomTarget.isRendered)
+
+        // Scroll BottomCard off-screen before invalidation.
+        store.detachSlot(pageScopeId: "page-percall-nt", identifier: "PerCallPrivacyView", slotId: "bottom")
+        viewEvents.removeAll()
+
+        // Stricter per-call noTargeting from a late slot terminally invalidates the screen.
+        let stricterTarget = RecordingSlotTarget()
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "late-nt",
+            pageScopeId: "page-percall-nt",
+            identifier: "PerCallPrivacyView",
+            location: "Footer",
+            attributes: ["noTargeting": "true"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: stricterTarget
+        ))
+
+        XCTAssertFalse(topTarget.isRendered)
+        XCTAssertFalse(stricterTarget.isRendered)
+
+        // Both mounted and scrolled-off placements must emit EmbeddedSizeChanged(0) before PlacementClosed once.
+        for (selector, pluginId) in [("TopBanner", "p-top"), ("BottomCard", "p-bottom")] {
+            let sizeZeroIndices = viewEvents.indices.filter {
+                guard let size = viewEvents[$0] as? RoktEvent.EmbeddedSizeChanged else { return false }
+                return size.identifier == selector && size.updatedHeight == 0
+            }
+            let closedIndices = viewEvents.indices.filter {
+                (viewEvents[$0] as? RoktEvent.PlacementClosed)?.identifier == pluginId
+            }
+            XCTAssertEqual(sizeZeroIndices.count, 1, "Expected one EmbeddedSizeChanged(0) for \(selector)")
+            XCTAssertEqual(closedIndices.count, 1, "Expected one PlacementClosed for \(pluginId)")
+            if let sizeIdx = sizeZeroIndices.first, let closedIdx = closedIndices.first {
+                XCTAssertLessThan(sizeIdx, closedIdx)
+            }
+        }
+
+        // Re-trigger (false -> true) and scroll-back re-attach must start no request.
+        store.triggerSlot(
+            pageScopeId: "page-percall-nt",
+            identifier: "PerCallPrivacyView",
+            slotId: "top",
+            isTriggered: false,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-percall-nt",
+            identifier: "PerCallPrivacyView",
+            slotId: "top",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+        let scrolledBackBottom = RecordingSlotTarget()
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "bottom-back",
+            pageScopeId: "page-percall-nt",
+            identifier: "PerCallPrivacyView",
+            location: "BottomCard",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: scrolledBackBottom
+        ))
+        XCTAssertFalse(viewEvents.contains { $0 is RoktEvent.ShowLoadingIndicator })
+        XCTAssertEqual(httpClient.requestCount, 1)
+        XCTAssertFalse(scrolledBackBottom.isRendered)
+
+        // Stricter per-call GPC via updateSlotAttributes is also terminal for that screen.
+        let gpcTarget = RecordingSlotTarget()
+        let req2Started = expectation(description: "GPC page initial request started")
+        httpClient.onRequestCount(2) { req2Started.fulfill() }
+        store.setSlotVisibility(pageScopeId: "page-percall-gpc", slotId: "g1", isVisible: true)
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "g1",
+            pageScopeId: "page-percall-gpc",
+            identifier: "GpcPrivacyView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: gpcTarget
+        ))
+        wait(for: [req2Started], timeout: 5.0)
+        httpClient.request(at: 1).complete(statusCode: 200, data: fixture)
+        waitForCondition { gpcTarget.isRendered }
+        XCTAssertTrue(gpcTarget.isRendered)
+        gpcEvents.removeAll()
+
+        store.updateSlotAttributes(
+            pageScopeId: "page-percall-gpc",
+            identifier: "GpcPrivacyView",
+            slotId: "g1",
+            attributes: ["gpcEnabled": "true"]
+        )
+        XCTAssertFalse(gpcTarget.isRendered)
+
+        store.triggerSlot(
+            pageScopeId: "page-percall-gpc",
+            identifier: "GpcPrivacyView",
+            slotId: "g1",
+            isTriggered: false,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-percall-gpc",
+            identifier: "GpcPrivacyView",
+            slotId: "g1",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+        XCTAssertFalse(gpcEvents.contains { $0 is RoktEvent.ShowLoadingIndicator })
+        XCTAssertEqual(httpClient.requestCount, 2)
+        XCTAssertFalse(gpcTarget.isRendered)
+    }
+
+    func testStricterPerCallPrivacyIsScopedPerIdentifier() throws {
+        let httpClient = ControlledOffersHTTPClient()
+        let impl = makeRealImplementation(httpClient: httpClient)
+        let store = impl.placementPageStore
+        let fixtureA = try makeEmbeddedFixture(selectors: [(id: "p-cross-a", selector: "TopBanner")])
+        let fixtureB = try makeEmbeddedFixture(selectors: [(id: "p-cross-b", selector: "TopBanner")])
+
+        var eventsA: [RoktEvent] = []
+        impl.mapEvents(viewName: "IdentifierAView") { event in
+            eventsA.append(event)
+        }
+        var eventsB: [RoktEvent] = []
+        impl.mapEvents(viewName: "IdentifierBView") { event in
+            eventsB.append(event)
+        }
+
+        let targetA = RecordingSlotTarget()
+        let req1Started = expectation(description: "Identifier A request started")
+        httpClient.onRequestCount(1) { req1Started.fulfill() }
+
+        store.setSlotVisibility(pageScopeId: "page-cross-id-privacy", slotId: "a1", isVisible: true)
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "a1",
+            pageScopeId: "page-cross-id-privacy",
+            identifier: "IdentifierAView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: targetA
+        ))
+        wait(for: [req1Started], timeout: 5.0)
+        httpClient.request(at: 0).complete(statusCode: 200, data: fixtureA)
+        waitForCondition { targetA.isRendered }
+        XCTAssertTrue(targetA.isRendered)
+        eventsA.removeAll()
+        eventsB.removeAll()
+
+        let targetB = RecordingSlotTarget()
+        let req2Started = expectation(description: "Identifier B request started")
+        httpClient.onRequestCount(2) { req2Started.fulfill() }
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "b1",
+            pageScopeId: "page-cross-id-privacy",
+            identifier: "IdentifierBView",
+            location: "TopBanner",
+            attributes: ["noTargeting": "true"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: targetB
+        ))
+        wait(for: [req2Started], timeout: 5.0)
+        httpClient.request(at: 1).complete(statusCode: 200, data: fixtureB)
+        waitForCondition { targetB.isRendered }
+
+        XCTAssertTrue(targetA.isRendered)
+        XCTAssertTrue(targetB.isRendered)
+        XCTAssertFalse(eventsA.contains { $0 is RoktEvent.PlacementClosed })
+        eventsA.removeAll()
+        eventsB.removeAll()
+
+        let stricterTargetA = RecordingSlotTarget()
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "a2",
+            pageScopeId: "page-cross-id-privacy",
+            identifier: "IdentifierAView",
+            location: "Footer",
+            attributes: ["noTargeting": "true"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: stricterTargetA
+        ))
+
+        XCTAssertFalse(targetA.isRendered)
+        XCTAssertFalse(stricterTargetA.isRendered)
+        XCTAssertTrue(targetB.isRendered)
+        XCTAssertFalse(eventsB.contains { $0 is RoktEvent.PlacementClosed })
+        let sizeZeroIdx = eventsA.firstIndex {
+            guard let size = $0 as? RoktEvent.EmbeddedSizeChanged else { return false }
+            return size.identifier == "TopBanner" && size.updatedHeight == 0
+        }
+        let closedIdx = eventsA.firstIndex { ($0 as? RoktEvent.PlacementClosed)?.identifier == "p-cross-a" }
+        XCTAssertNotNil(sizeZeroIdx)
+        XCTAssertNotNil(closedIdx)
+        if let sizeZeroIdx, let closedIdx {
+            XCTAssertLessThan(sizeZeroIdx, closedIdx)
+        }
+
+        store.triggerSlot(
+            pageScopeId: "page-cross-id-privacy",
+            identifier: "IdentifierAView",
+            slotId: "a1",
+            isTriggered: false,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-cross-id-privacy",
+            identifier: "IdentifierAView",
+            slotId: "a1",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+
+        XCTAssertFalse(eventsA.contains { $0 is RoktEvent.ShowLoadingIndicator })
+        XCTAssertEqual(httpClient.requestCount, 2)
+    }
+
+    func testSameAccountReinitPreservesFailedEntryAndIdleSiblingEligibility() throws {
+        let httpClient = ControlledOffersHTTPClient()
+        let impl = makeRealImplementation(tagId: "tag-reinit-failed", httpClient: httpClient)
+        let store = impl.placementPageStore
+        let fixtureA = try makeEmbeddedFixture(selectors: [(id: "p-reinit-a", selector: "TopBanner")])
+        let fixtureB = try makeEmbeddedFixture(selectors: [(id: "p-reinit-b", selector: "TopBanner")])
+
+        let targetA = RecordingSlotTarget()
+        let targetB = RecordingSlotTarget()
+        let req1Started = expectation(description: "Initial failed request started")
+        httpClient.onRequestCount(1) { req1Started.fulfill() }
+
+        store.setSlotVisibility(pageScopeId: "page-reinit-failed", slotId: "a1", isVisible: true)
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "a1",
+            pageScopeId: "page-reinit-failed",
+            identifier: "FailedView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: targetA
+        ))
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "b1",
+            pageScopeId: "page-reinit-failed",
+            identifier: "IdleSiblingView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: false,
+            target: targetB
+        ))
+        wait(for: [req1Started], timeout: 5.0)
+
+        var failedEvents: [RoktEvent] = []
+        impl.mapEvents(viewName: "FailedView") { failedEvents.append($0) }
+        httpClient.request(at: 0).complete(statusCode: 500, data: Data())
+        waitForCondition { failedEvents.contains { $0 is RoktEvent.PlacementFailure } }
+
+        impl.initWith(roktTagId: "tag-reinit-failed", mParticleKitDetails: nil)
+
+        let req2Started = expectation(description: "Idle sibling request started after re-init")
+        httpClient.onRequestCount(2) { req2Started.fulfill() }
+        store.triggerSlot(
+            pageScopeId: "page-reinit-failed",
+            identifier: "IdleSiblingView",
+            slotId: "b1",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+        wait(for: [req2Started], timeout: 5.0)
+        httpClient.request(at: 1).complete(statusCode: 200, data: fixtureB)
+        waitForCondition { targetB.isRendered }
+        XCTAssertTrue(targetB.isRendered)
+
+        let req3Started = expectation(description: "Transiently failed entry retried after re-init")
+        httpClient.onRequestCount(3) { req3Started.fulfill() }
+        store.triggerSlot(
+            pageScopeId: "page-reinit-failed",
+            identifier: "FailedView",
+            slotId: "a1",
+            isTriggered: false,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-reinit-failed",
+            identifier: "FailedView",
+            slotId: "a1",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+        wait(for: [req3Started], timeout: 5.0)
+        httpClient.request(at: 2).complete(statusCode: 200, data: fixtureA)
+        waitForCondition { targetA.isRendered }
+        XCTAssertTrue(targetA.isRendered)
+    }
+
+    func testSameAccountReinitClosesRenderedAndLoadingEntriesWithoutBlockingIdleSiblings() throws {
+        let httpClient = ControlledOffersHTTPClient()
+        let impl = makeRealImplementation(tagId: "tag-reinit-rendered", httpClient: httpClient)
+        let store = impl.placementPageStore
+        let fixtureA = try makeEmbeddedFixture(selectors: [(id: "p-reinit-ready", selector: "TopBanner")])
+        let fixtureB = try makeEmbeddedFixture(selectors: [(id: "p-reinit-loading", selector: "TopBanner")])
+        let fixtureC = try makeEmbeddedFixture(selectors: [(id: "p-reinit-idle", selector: "TopBanner")])
+
+        var eventsA: [RoktEvent] = []
+        impl.mapEvents(viewName: "ReinitRenderedView") { eventsA.append($0) }
+        var eventsB: [RoktEvent] = []
+        impl.mapEvents(viewName: "ReinitLoadingView") { eventsB.append($0) }
+
+        let targetA = RecordingSlotTarget()
+        let targetB = RecordingSlotTarget()
+        let targetC = RecordingSlotTarget()
+        let req1Started = expectation(description: "Rendered entry request started")
+        httpClient.onRequestCount(1) { req1Started.fulfill() }
+
+        store.setSlotVisibility(pageScopeId: "page-reinit-active", slotId: "a1", isVisible: true)
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "a1",
+            pageScopeId: "page-reinit-active",
+            identifier: "ReinitRenderedView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: targetA
+        ))
+        wait(for: [req1Started], timeout: 5.0)
+        httpClient.request(at: 0).complete(statusCode: 200, data: fixtureA)
+        waitForCondition { targetA.isRendered }
+        XCTAssertTrue(targetA.isRendered)
+
+        let req2Started = expectation(description: "Loading entry request started")
+        httpClient.onRequestCount(2) { req2Started.fulfill() }
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "b1",
+            pageScopeId: "page-reinit-active",
+            identifier: "ReinitLoadingView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: targetB
+        ))
+        wait(for: [req2Started], timeout: 5.0)
+
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "c1",
+            pageScopeId: "page-reinit-active",
+            identifier: "ReinitIdleView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: false,
+            target: targetC
+        ))
+
+        eventsA.removeAll()
+        eventsB.removeAll()
+
+        impl.initWith(roktTagId: "tag-reinit-rendered", mParticleKitDetails: nil)
+
+        XCTAssertFalse(targetA.isRendered)
+        XCTAssertTrue(store.hasActiveEntry(
+            for: PlacementPageKey(pageScopeId: "page-reinit-active", identifier: "ReinitRenderedView")
+        ))
+        XCTAssertTrue(store.hasActiveEntry(
+            for: PlacementPageKey(pageScopeId: "page-reinit-active", identifier: "ReinitLoadingView")
+        ))
+        let sizeZeroIdx = eventsA.firstIndex {
+            guard let size = $0 as? RoktEvent.EmbeddedSizeChanged else { return false }
+            return size.identifier == "TopBanner" && size.updatedHeight == 0
+        }
+        let closedIdx = eventsA.firstIndex { ($0 as? RoktEvent.PlacementClosed)?.identifier == "p-reinit-ready" }
+        XCTAssertNotNil(sizeZeroIdx)
+        XCTAssertNotNil(closedIdx)
+        if let sizeZeroIdx, let closedIdx {
+            XCTAssertLessThan(sizeZeroIdx, closedIdx)
+        }
+        XCTAssertTrue(eventsB.contains { $0 is RoktEvent.HideLoadingIndicator })
+
+        let req3Started = expectation(description: "Idle sibling request started after active re-init")
+        httpClient.onRequestCount(3) { req3Started.fulfill() }
+        store.triggerSlot(
+            pageScopeId: "page-reinit-active",
+            identifier: "ReinitIdleView",
+            slotId: "c1",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+        wait(for: [req3Started], timeout: 5.0)
+        httpClient.request(at: 2).complete(statusCode: 200, data: fixtureC)
+        waitForCondition { targetC.isRendered }
+        XCTAssertTrue(targetC.isRendered)
+
+        let req4Started = expectation(description: "Closed rendered entry request started on re-trigger")
+        httpClient.onRequestCount(4) { req4Started.fulfill() }
+        store.triggerSlot(
+            pageScopeId: "page-reinit-active",
+            identifier: "ReinitRenderedView",
+            slotId: "a1",
+            isTriggered: false,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-reinit-active",
+            identifier: "ReinitRenderedView",
+            slotId: "a1",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+        wait(for: [req4Started], timeout: 5.0)
+        XCTAssertEqual(httpClient.requestCount, 4)
+        guard httpClient.requestCount == 4 else { return }
+        httpClient.request(at: 3).complete(statusCode: 200, data: fixtureA)
+        waitForCondition { targetA.isRendered }
+        XCTAssertTrue(targetA.isRendered)
+
+        let req5Started = expectation(description: "Closed loading entry request started on re-trigger")
+        httpClient.onRequestCount(5) { req5Started.fulfill() }
+        store.triggerSlot(
+            pageScopeId: "page-reinit-active",
+            identifier: "ReinitLoadingView",
+            slotId: "b1",
+            isTriggered: false,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-reinit-active",
+            identifier: "ReinitLoadingView",
+            slotId: "b1",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+        wait(for: [req5Started], timeout: 5.0)
+        XCTAssertEqual(httpClient.requestCount, 5)
+        guard httpClient.requestCount == 5 else { return }
+        httpClient.request(at: 4).complete(statusCode: 200, data: fixtureB)
+        waitForCondition { targetB.isRendered }
+        XCTAssertTrue(targetB.isRendered)
+    }
+
+    func testSameAccountReinitBeforeQueuedOffMainPrivacyInvalidationStaysTerminal() throws {
+        let httpClient = ControlledOffersHTTPClient()
+        let impl = makeRealImplementation(tagId: "tag-reinit-privacy-race", httpClient: httpClient)
+        let store = impl.placementPageStore
+        let fixture = try makeEmbeddedFixture(selectors: [(id: "p-reinit-priv-race", selector: "TopBanner")])
+
+        var postInvalidationShowLoadingCount = 0
+        var trackPostInvalidationEvents = false
+        for viewName in ["ReinitPrivacyRaceView", "ReinitPrivacyRaceSiblingView"] {
+            impl.mapEvents(viewName: viewName) { event in
+                if trackPostInvalidationEvents, event is RoktEvent.ShowLoadingIndicator {
+                    postInvalidationShowLoadingCount += 1
+                }
+            }
+        }
+
+        let targetA = RecordingSlotTarget()
+        let targetB = RecordingSlotTarget()
+        let req1Started = expectation(description: "Initial rendered request started")
+        httpClient.onRequestCount(1) { req1Started.fulfill() }
+
+        store.setSlotVisibility(pageScopeId: "page-reinit-privacy-race", slotId: "a1", isVisible: true)
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "a1",
+            pageScopeId: "page-reinit-privacy-race",
+            identifier: "ReinitPrivacyRaceView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: true,
+            target: targetA
+        ))
+        store.attachSlot(PlacementSlotRegistration(
+            slotId: "b1",
+            pageScopeId: "page-reinit-privacy-race",
+            identifier: "ReinitPrivacyRaceSiblingView",
+            location: "TopBanner",
+            attributes: ["email": "shopper@example.com"],
+            config: nil,
+            placementOptions: nil,
+            onEvent: nil,
+            isTriggered: false,
+            target: targetB
+        ))
+        wait(for: [req1Started], timeout: 5.0)
+        httpClient.request(at: 0).complete(statusCode: 200, data: fixture)
+        waitForCondition { targetA.isRendered }
+        XCTAssertTrue(targetA.isRendered)
+
+        trackPostInvalidationEvents = true
+
+        // Apply opt-out off-main so its store invalidation is queued asynchronously on main,
+        // then run same-account initWith synchronously on main before that queued task executes.
+        let offMainDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            impl.setPrivacyControl(RoktPrivacyControl(noTargeting: true))
+            offMainDone.signal()
+        }
+        XCTAssertEqual(offMainDone.wait(timeout: .now() + 5.0), .success)
+
+        impl.initWith(roktTagId: "tag-reinit-privacy-race", mParticleKitDetails: nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertFalse(targetA.isRendered)
+
+        store.triggerSlot(
+            pageScopeId: "page-reinit-privacy-race",
+            identifier: "ReinitPrivacyRaceView",
+            slotId: "a1",
+            isTriggered: false,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-reinit-privacy-race",
+            identifier: "ReinitPrivacyRaceView",
+            slotId: "a1",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-reinit-privacy-race",
+            identifier: "ReinitPrivacyRaceSiblingView",
+            slotId: "b1",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+
+        impl.setPrivacyControl(RoktPrivacyControl(noTargeting: false))
+        store.triggerSlot(
+            pageScopeId: "page-reinit-privacy-race",
+            identifier: "ReinitPrivacyRaceView",
+            slotId: "a1",
+            isTriggered: false,
+            attributes: ["email": "shopper@example.com"]
+        )
+        store.triggerSlot(
+            pageScopeId: "page-reinit-privacy-race",
+            identifier: "ReinitPrivacyRaceView",
+            slotId: "a1",
+            isTriggered: true,
+            attributes: ["email": "shopper@example.com"]
+        )
+
+        XCTAssertEqual(postInvalidationShowLoadingCount, 0)
+        XCTAssertEqual(httpClient.requestCount, 1)
+        XCTAssertFalse(targetA.isRendered)
+        XCTAssertFalse(targetB.isRendered)
     }
 }

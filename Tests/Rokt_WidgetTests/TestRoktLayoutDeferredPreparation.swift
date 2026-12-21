@@ -1201,7 +1201,8 @@ final class TestRoktLayoutDeferredPreparation: XCTestCase {
         recordingImplementation.drainIdleRetries()
         XCTAssertEqual(recordingImplementation.executions.count, 1)
 
-        // Triggering again after clearSession must re-prepare instead of reusing stale attributes.
+        // Triggering again after clearSession must re-prepare instead of reusing stale attributes,
+        // because the busy execute attempt before clearSession was never accepted.
         viewModel.handleTriggerChange(true, isTriggeredProvider: { true }, prepareAttributes: preparer)
         XCTAssertEqual(completions.count, 2)
         completions[1](["session": "next"])
@@ -2279,6 +2280,195 @@ final class TestRoktLayoutDeferredPreparation: XCTestCase {
         XCTAssertEqual(recordingImplementation.executions.count, 2)
         let secondExecution = try XCTUnwrap(recordingImplementation.executions.last)
         XCTAssertEqual(secondExecution.attributes, ["attempt": "2"])
+    }
+
+    func test_deferredPreparation_invalidationTokenChange_doesNotReviveAfterClearSession() throws {
+        let viewModel = RoktLayoutViewModel(
+            identifier: "CheckoutView",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        var prepareCalls = 0
+        viewModel.handleAppear(isTriggered: { true }, prepareAttributes: { completion in
+            prepareCalls += 1
+            completion(["attempt": "\(prepareCalls)"])
+        }, invalidationToken: "v1")
+        XCTAssertEqual(prepareCalls, 1)
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+
+        var collapsedHeights: [CGFloat] = []
+        let firstLoader = try XCTUnwrap(recordingImplementation.executions.first?.layout)
+        firstLoader.load(onSizeChanged: { collapsedHeights.append($0) }, injectedView: { Text("First") })
+        if case .empty = viewModel.state {
+            XCTFail("Expected initial layout to render before clearSession")
+        }
+        XCTAssertTrue(collapsedHeights.isEmpty)
+
+        recordingImplementation.clearSession()
+
+        viewModel.handleInvalidationTokenChange(
+            "v2",
+            isTriggeredProvider: { true },
+            prepareAttributes: { completion in
+                prepareCalls += 1
+                completion(["attempt": "revived"])
+            }
+        )
+        viewModel.handleInvalidationTokenChange(
+            "v3",
+            isTriggeredProvider: { true },
+            prepareAttributes: { completion in
+                prepareCalls += 1
+                completion(["attempt": "revived-again"])
+            }
+        )
+
+        XCTAssertEqual(collapsedHeights, [0])
+        if case .ready = viewModel.state {
+            XCTFail("Expected displayed layout to stay closed when token changes after clearSession")
+        }
+        XCTAssertEqual(prepareCalls, 1)
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+    }
+
+    func test_deferredPreparation_invalidationTokenChange_doesNotReviveAfterPrivacyOptOut() throws {
+        let viewModel = RoktLayoutViewModel(
+            identifier: "CheckoutView",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        var prepareCalls = 0
+        viewModel.handleAppear(isTriggered: { true }, prepareAttributes: { completion in
+            prepareCalls += 1
+            completion(["attempt": "\(prepareCalls)"])
+        }, invalidationToken: "v1")
+        XCTAssertEqual(prepareCalls, 1)
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+
+        var collapsedHeights: [CGFloat] = []
+        let firstLoader = try XCTUnwrap(recordingImplementation.executions.first?.layout)
+        firstLoader.load(onSizeChanged: { collapsedHeights.append($0) }, injectedView: { Text("First") })
+        if case .empty = viewModel.state {
+            XCTFail("Expected initial layout to render before privacy opt-out")
+        }
+        XCTAssertTrue(collapsedHeights.isEmpty)
+
+        recordingImplementation.setPrivacyControl(RoktPrivacyControl(noTargeting: true))
+
+        viewModel.handleInvalidationTokenChange(
+            "v2",
+            isTriggeredProvider: { true },
+            prepareAttributes: { completion in
+                prepareCalls += 1
+                completion(["attempt": "revived-optout"])
+            }
+        )
+        // Opting back in and changing the token again must still not revive the invalidated screen.
+        recordingImplementation.setPrivacyControl(RoktPrivacyControl(noTargeting: false))
+        viewModel.handleInvalidationTokenChange(
+            "v3",
+            isTriggeredProvider: { true },
+            prepareAttributes: { completion in
+                prepareCalls += 1
+                completion(["attempt": "revived-optin"])
+            }
+        )
+
+        XCTAssertEqual(collapsedHeights, [0])
+        if case .ready = viewModel.state {
+            XCTFail("Expected displayed layout to stay closed when token changes after privacy opt-out")
+        }
+        XCTAssertEqual(prepareCalls, 1)
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+    }
+
+    func test_deferredPreparation_offScreenClearSession_staysTerminalOnReturn() throws {
+        let viewModel = RoktLayoutViewModel(
+            identifier: "CheckoutView",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        var prepareCalls = 0
+        let preparer: Rokt_Widget.RoktLayoutViewModel.AttributePreparer = { completion in
+            prepareCalls += 1
+            completion(["attempt": "\(prepareCalls)"])
+        }
+
+        // Show, select, and render on screen.
+        viewModel.handleAppear(isTriggered: { true }, prepareAttributes: preparer, invalidationToken: "v1")
+        XCTAssertEqual(prepareCalls, 1)
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+        let firstLoader = try XCTUnwrap(recordingImplementation.executions.first?.layout)
+        firstLoader.load(onSizeChanged: { _ in }, injectedView: { Text("Initial") })
+        if case .empty = viewModel.state {
+            XCTFail("Expected initial layout to render before navigating away")
+        }
+
+        // Navigate away, reset session while off-screen, then return to the same screen instance.
+        viewModel.handleDisappear()
+        recordingImplementation.clearSession()
+        viewModel.handleAppear(isTriggered: { true }, prepareAttributes: preparer, invalidationToken: "v1")
+
+        XCTAssertEqual(prepareCalls, 1)
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+        if case .ready = viewModel.state {
+            XCTFail("Expected screen instance to stay empty after off-screen clearSession")
+        }
+
+        // A new screen instance selects again in the new session.
+        let nextScreenViewModel = RoktLayoutViewModel(
+            identifier: "CheckoutView",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        nextScreenViewModel.handleAppear(isTriggered: { true }, prepareAttributes: preparer, invalidationToken: "v1")
+        XCTAssertEqual(prepareCalls, 2)
+        XCTAssertEqual(recordingImplementation.executions.count, 2)
+    }
+
+    func test_deferredPreparation_offScreenPrivacyOptOut_staysTerminalOnReturnEvenAfterOptingBackIn() throws {
+        let viewModel = RoktLayoutViewModel(
+            identifier: "CheckoutView",
+            location: "Location1",
+            config: nil,
+            placementOptions: nil,
+            onRoktEvent: nil
+        )
+        var prepareCalls = 0
+        let preparer: Rokt_Widget.RoktLayoutViewModel.AttributePreparer = { completion in
+            prepareCalls += 1
+            completion(["attempt": "\(prepareCalls)"])
+        }
+
+        // Show, select, and render on screen.
+        viewModel.handleAppear(isTriggered: { true }, prepareAttributes: preparer, invalidationToken: "v1")
+        XCTAssertEqual(prepareCalls, 1)
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+        let firstLoader = try XCTUnwrap(recordingImplementation.executions.first?.layout)
+        firstLoader.load(onSizeChanged: { _ in }, injectedView: { Text("Initial") })
+        if case .empty = viewModel.state {
+            XCTFail("Expected initial layout to render before navigating away")
+        }
+
+        // Navigate away, opt out and opt back in while off-screen, then return to the same screen instance.
+        viewModel.handleDisappear()
+        recordingImplementation.setPrivacyControl(RoktPrivacyControl(noTargeting: true))
+        recordingImplementation.setPrivacyControl(RoktPrivacyControl(noTargeting: false))
+        viewModel.handleAppear(isTriggered: { true }, prepareAttributes: preparer, invalidationToken: "v1")
+
+        XCTAssertEqual(prepareCalls, 1)
+        XCTAssertEqual(recordingImplementation.executions.count, 1)
+        if case .ready = viewModel.state {
+            XCTFail("Expected screen instance to stay empty after off-screen privacy opt-out")
+        }
     }
 }
 
