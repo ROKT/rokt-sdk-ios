@@ -691,4 +691,446 @@ final class TestOffersExecuteWiring: XCTestCase {
                                       generation: cacheProperties.generation,
                                       offersRequests: { offersRequests })
     }
+
+    private enum DelayedInitOutcome {
+        case success(data: Data)
+        case status(Int)
+    }
+
+    private struct PendingInitCompletion {
+        let queue: DispatchQueue
+        let handler: (RoktHTTPRequestResult) -> Void
+        let url: URL
+    }
+
+    private final class DelayedInitHTTPClient: HTTPClientAdapter {
+        private var pendingCompletions: [PendingInitCompletion] = []
+        private let lock = NSLock()
+
+        var requestCount: Int {
+            lock.withLock { pendingCompletions.count }
+        }
+
+        func completeNext(with outcome: DelayedInitOutcome) {
+            let next: PendingInitCompletion? = lock.withLock {
+                guard !pendingCompletions.isEmpty else { return nil }
+                return pendingCompletions.removeFirst()
+            }
+            guard let completion = next else { return }
+            let result: RoktHTTPRequestResult
+            switch outcome {
+            case .success(let data):
+                result = RoktHTTPRequestResult(
+                    httpURLResponse: HTTPURLResponse(url: completion.url, statusCode: 200, httpVersion: nil, headerFields: nil),
+                    responseData: data,
+                    responseError: nil,
+                    jsonSerialisedResponseData: .success(NSNull())
+                )
+            case .status(let code):
+                result = RoktHTTPRequestResult(
+                    httpURLResponse: HTTPURLResponse(url: completion.url, statusCode: code, httpVersion: nil, headerFields: nil),
+                    responseData: nil,
+                    responseError: nil,
+                    jsonSerialisedResponseData: .success(NSNull())
+                )
+            }
+            completion.queue.async { completion.handler(result) }
+        }
+
+        func updateTimeout(timeout: Double) {}
+
+        @discardableResult
+        func startRequestWith(
+            urlAddress: String,
+            method: RoktHTTPMethod,
+            parameters: RoktHTTPParameters?,
+            parameterArray: RoktHTTPParameterArray?,
+            headers: RoktHTTPHeaders?,
+            onRequestStart: (() -> Void)?,
+            requestTimeout: TimeInterval?,
+            completionQueue: DispatchQueue,
+            completionHandler: ((RoktHTTPRequestResult) -> Void)?
+        ) -> URLRequest? {
+            let url = URL(string: urlAddress) ?? URL(string: Environment.Prod.gatewayBaseURL)!
+            if let completionHandler {
+                lock.withLock {
+                    pendingCompletions.append(
+                        PendingInitCompletion(queue: completionQueue, handler: completionHandler, url: url)
+                    )
+                }
+            }
+            return nil
+        }
+
+        func downloadFile(
+            source urlAddress: String,
+            destinationURL: URL,
+            options: [RoktDownloadOptions],
+            parameters: RoktHTTPParameters?,
+            headers: RoktHTTPHeaders?,
+            requestTimeout: TimeInterval?,
+            completionQueue: DispatchQueue,
+            completionHandler: ((RoktDownloadResult) -> Void)?
+        ) {}
+    }
+
+    private static let initSuccessBody = Data(
+        """
+        {
+          "session_id": "sess-1",
+          "session_token": { "token": "jwt", "expires_at": 32503680000000 },
+          "feature_flags": { "rokt-tracking-status": true },
+          "fonts": []
+        }
+        """.utf8
+    )
+
+    private func renderableFixture() throws -> Data {
+        let url = try XCTUnwrap(
+            Bundle.module.url(forResource: "offers_render_shoppable", withExtension: "json"),
+            "offers_render_shoppable.json missing from the test bundle"
+        )
+        return try Data(contentsOf: url)
+    }
+
+    private func makeEmbeddedPlacement() -> [String: RoktEmbeddedView] {
+        let embeddedView = RoktEmbeddedView()
+        window.rootViewController?.view.addSubview(embeddedView)
+        return ["#rokt": embeddedView]
+    }
+
+    private func waitForMainQueueSettled() {
+        let settled = expectation(description: "main queue settled")
+        DispatchQueue.main.async { settled.fulfill() }
+        wait(for: [settled], timeout: 5)
+    }
+
+    func test_execute_beforeInitCompletes_waitsAndSendsOneOffersRequestOnSuccess() throws {
+        let initClient = DelayedInitHTTPClient()
+        impl.rendersPlacements = true
+        impl.makeTxnInitServiceOverride = { tagId, _ in
+            TxnInitService(
+                environment: .Prod,
+                accountId: tagId,
+                sdkVersion: "5.2.2",
+                layoutSchemaVersion: "1.0",
+                httpClient: initClient
+            )
+        }
+        var offersRequestCount = 0
+        let makeOffers = offersOverride(data: try renderableFixture(), status: 200, onRequest: { _ in
+            offersRequestCount += 1
+        })
+        impl.makeOffersServiceOverride = makeOffers
+
+        var failures = 0
+        impl.initWith(roktTagId: "tag-cold-start", mParticleKitDetails: nil)
+        waitUntil({ initClient.requestCount == 1 }, timeout: 5)
+
+        impl.execute(
+            viewName: "checkout",
+            attributes: ["email": "a@b.com"],
+            placements: makeEmbeddedPlacement(),
+            config: nil
+        ) { event in
+            if event is RoktEvent.PlacementFailure { failures += 1 }
+        }
+        XCTAssertEqual(offersRequestCount, 0)
+        XCTAssertEqual(failures, 0)
+
+        initClient.completeNext(with: .success(data: Self.initSuccessBody))
+        waitUntil({ self.impl.capturedPage != nil }, timeout: 10)
+        waitForMainQueueSettled()
+        XCTAssertEqual(offersRequestCount, 1)
+        XCTAssertEqual(failures, 0)
+    }
+
+    func test_execute_beforeInitCompletes_emitsOnePlacementFailureOnFirstInitFailure() {
+        let initClient = DelayedInitHTTPClient()
+        impl.initRetryScheduler = { _, _ in }
+        impl.makeTxnInitServiceOverride = { tagId, _ in
+            TxnInitService(
+                environment: .Prod,
+                accountId: tagId,
+                sdkVersion: "5.2.2",
+                layoutSchemaVersion: "1.0",
+                httpClient: initClient
+            )
+        }
+        var failures = 0
+        let failed = expectation(description: "one failure on retryable first init failure")
+        failed.assertForOverFulfill = true
+
+        impl.initWith(roktTagId: "tag-cold-fail", mParticleKitDetails: nil)
+        waitUntil({ initClient.requestCount == 1 }, timeout: 5)
+
+        impl.execute(viewName: "checkout", attributes: [:], config: nil) { event in
+            if event is RoktEvent.PlacementFailure {
+                failures += 1
+                failed.fulfill()
+            }
+        }
+        initClient.completeNext(with: .status(503))
+
+        wait(for: [failed], timeout: 5)
+        XCTAssertEqual(failures, 1)
+    }
+
+    func test_execute_beforeInitCompletes_timesOutWithPlacementFailure() {
+        let initClient = DelayedInitHTTPClient()
+        impl.initWaitTimeoutSeconds = 0.2
+        impl.makeTxnInitServiceOverride = { tagId, _ in
+            TxnInitService(
+                environment: .Prod,
+                accountId: tagId,
+                sdkVersion: "5.2.2",
+                layoutSchemaVersion: "1.0",
+                httpClient: initClient
+            )
+        }
+        var offersRequestCount = 0
+        impl.makeOffersServiceOverride = offersOverride(data: nil, status: 200, onRequest: { _ in
+            offersRequestCount += 1
+        })
+        let failed = expectation(description: "placement failure on init wait timeout")
+
+        impl.initWith(roktTagId: "tag-cold-timeout", mParticleKitDetails: nil)
+        waitUntil({ initClient.requestCount == 1 }, timeout: 5)
+
+        impl.execute(viewName: "checkout", attributes: [:], config: nil) { event in
+            if event is RoktEvent.PlacementFailure { failed.fulfill() }
+        }
+        wait(for: [failed], timeout: 5)
+
+        initClient.completeNext(with: .success(data: Self.initSuccessBody))
+        waitUntil({ self.impl.isInitialized }, timeout: 5)
+        XCTAssertEqual(offersRequestCount, 0)
+    }
+
+    func test_execute_beforeInitCompletes_cancelledByClearSession() {
+        let initClient = DelayedInitHTTPClient()
+        impl.rendersPlacements = false
+        impl.makeTxnInitServiceOverride = { tagId, _ in
+            TxnInitService(
+                environment: .Prod,
+                accountId: tagId,
+                sdkVersion: "5.2.2",
+                layoutSchemaVersion: "1.0",
+                httpClient: initClient
+            )
+        }
+        var offersRequestCount = 0
+        impl.makeOffersServiceOverride = offersOverride(data: nil, status: 200, onRequest: { _ in
+            offersRequestCount += 1
+        })
+        var failures = 0
+
+        impl.initWith(roktTagId: "tag-cold-clear", mParticleKitDetails: nil)
+        waitUntil({ initClient.requestCount == 1 }, timeout: 5)
+
+        impl.execute(viewName: "checkout", attributes: [:], config: nil) { event in
+            if event is RoktEvent.PlacementFailure { failures += 1 }
+        }
+        impl.clearSession()
+        initClient.completeNext(with: .success(data: Self.initSuccessBody))
+        waitUntil({ self.impl.isInitialized }, timeout: 5)
+
+        XCTAssertEqual(offersRequestCount, 0)
+        XCTAssertEqual(failures, 0)
+    }
+
+    func test_execute_withoutInitCall_failsImmediatelyWithPlacementFailure() {
+        let failed = expectation(description: "immediate placement failure without init")
+        impl.execute(viewName: "checkout", attributes: [:], config: nil) { event in
+            if event is RoktEvent.PlacementFailure { failed.fulfill() }
+        }
+        wait(for: [failed], timeout: 1)
+    }
+
+    func test_execute_twoCallsBeforeInitCompletes_firstRunsAndSecondFailsBusy() throws {
+        let initClient = DelayedInitHTTPClient()
+        impl.rendersPlacements = true
+        impl.makeTxnInitServiceOverride = { tagId, _ in
+            TxnInitService(
+                environment: .Prod,
+                accountId: tagId,
+                sdkVersion: "5.2.2",
+                layoutSchemaVersion: "1.0",
+                httpClient: initClient
+            )
+        }
+        var offersRequestCount = 0
+        impl.makeOffersServiceOverride = offersOverride(data: try renderableFixture(), status: 200, onRequest: { _ in
+            offersRequestCount += 1
+        })
+        var firstFailures = 0
+        let secondFailed = expectation(description: "second queued execute fails while first is executing")
+
+        impl.initWith(roktTagId: "tag-cold-two", mParticleKitDetails: nil)
+        waitUntil({ initClient.requestCount == 1 }, timeout: 5)
+
+        impl.execute(
+            viewName: "first",
+            attributes: [:],
+            placements: makeEmbeddedPlacement(),
+            config: nil
+        ) { event in
+            if event is RoktEvent.PlacementFailure { firstFailures += 1 }
+        }
+        impl.execute(viewName: "second", attributes: [:], config: nil) { event in
+            if event is RoktEvent.PlacementFailure { secondFailed.fulfill() }
+        }
+
+        initClient.completeNext(with: .success(data: Self.initSuccessBody))
+        waitUntil({ self.impl.capturedPage != nil }, timeout: 10)
+        waitForMainQueueSettled()
+        wait(for: [secondFailed], timeout: 5)
+        XCTAssertEqual(firstFailures, 0)
+        XCTAssertEqual(offersRequestCount, 1)
+    }
+
+    func test_initWaitDefaultTimeout_isThreeSeconds() {
+        XCTAssertEqual(impl.initWaitTimeoutSeconds, 3)
+    }
+
+    func test_execute_beforeInitCompletes_pageChanged_dropsWithPlacementFailure() {
+        let initClient = DelayedInitHTTPClient()
+        let vcA = UIViewController()
+        let vcB = UIViewController()
+        var currentVC: UIViewController? = vcA
+        impl.currentTopViewControllerProvider = { currentVC }
+        impl.rendersPlacements = false
+        impl.makeTxnInitServiceOverride = { tagId, _ in
+            TxnInitService(
+                environment: .Prod,
+                accountId: tagId,
+                sdkVersion: "5.2.2",
+                layoutSchemaVersion: "1.0",
+                httpClient: initClient
+            )
+        }
+        var offersRequestCount = 0
+        impl.makeOffersServiceOverride = offersOverride(data: nil, status: 200, onRequest: { _ in
+            offersRequestCount += 1
+        })
+        let failed = expectation(description: "placement failure when page changed during init wait")
+
+        impl.initWith(roktTagId: "tag-cold-page-changed", mParticleKitDetails: nil)
+        waitUntil({ initClient.requestCount == 1 }, timeout: 5)
+
+        impl.execute(viewName: "checkout", attributes: [:], config: nil) { event in
+            if event is RoktEvent.PlacementFailure { failed.fulfill() }
+        }
+        currentVC = vcB
+        initClient.completeNext(with: .success(data: Self.initSuccessBody))
+        wait(for: [failed], timeout: 5)
+        waitUntil({ self.impl.isInitialized }, timeout: 5)
+        XCTAssertEqual(offersRequestCount, 0)
+    }
+
+    func test_execute_beforeInitCompletes_unknownPage_keepsAndExecutesOnInitSuccess() throws {
+        let initClient = DelayedInitHTTPClient()
+        impl.currentTopViewControllerProvider = { nil }
+        impl.rendersPlacements = true
+        impl.makeTxnInitServiceOverride = { tagId, _ in
+            TxnInitService(
+                environment: .Prod,
+                accountId: tagId,
+                sdkVersion: "5.2.2",
+                layoutSchemaVersion: "1.0",
+                httpClient: initClient
+            )
+        }
+        var offersRequestCount = 0
+        impl.makeOffersServiceOverride = offersOverride(data: try renderableFixture(), status: 200, onRequest: { _ in
+            offersRequestCount += 1
+        })
+        var failures = 0
+
+        impl.initWith(roktTagId: "tag-cold-unknown-page", mParticleKitDetails: nil)
+        waitUntil({ initClient.requestCount == 1 }, timeout: 5)
+
+        impl.execute(
+            viewName: "checkout",
+            attributes: [:],
+            placements: makeEmbeddedPlacement(),
+            config: nil
+        ) { event in
+            if event is RoktEvent.PlacementFailure { failures += 1 }
+        }
+        initClient.completeNext(with: .success(data: Self.initSuccessBody))
+        waitUntil({ self.impl.capturedPage != nil }, timeout: 10)
+        waitForMainQueueSettled()
+        XCTAssertEqual(failures, 0)
+        XCTAssertEqual(offersRequestCount, 1)
+    }
+
+    func test_execute_beforeInitCompletes_queueTimeElapsedPastThreeSeconds_timesOutImmediately() {
+        let initClient = DelayedInitHTTPClient()
+        let fixedNow = Date(timeIntervalSince1970: 1_700_000_010)
+        impl.currentDateProvider = { fixedNow }
+        impl.rendersPlacements = false
+        impl.makeTxnInitServiceOverride = { tagId, _ in
+            TxnInitService(
+                environment: .Prod,
+                accountId: tagId,
+                sdkVersion: "5.2.2",
+                layoutSchemaVersion: "1.0",
+                httpClient: initClient
+            )
+        }
+        var offersRequestCount = 0
+        impl.makeOffersServiceOverride = offersOverride(data: nil, status: 200, onRequest: { _ in
+            offersRequestCount += 1
+        })
+        let failed = expectation(description: "immediate timeout when queue wait already reached 3 s")
+        let queuedOptions = RoktPlacementOptions(timestamp: 1_700_000_006_500)
+
+        impl.initWith(roktTagId: "tag-cold-queue-expired", mParticleKitDetails: nil)
+        waitUntil({ initClient.requestCount == 1 }, timeout: 5)
+
+        impl.execute(
+            viewName: "checkout",
+            attributes: [:],
+            config: nil,
+            placementOptions: queuedOptions
+        ) { event in
+            if event is RoktEvent.PlacementFailure { failed.fulfill() }
+        }
+        wait(for: [failed], timeout: 1)
+        initClient.completeNext(with: .success(data: Self.initSuccessBody))
+        waitUntil({ self.impl.isInitialized }, timeout: 5)
+        XCTAssertEqual(offersRequestCount, 0)
+    }
+
+    func test_execute_beforeInitCompletes_partialQueueTime_usesRemainingBudget() {
+        let initClient = DelayedInitHTTPClient()
+        let fixedNow = Date(timeIntervalSince1970: 1_700_000_010)
+        impl.currentDateProvider = { fixedNow }
+        impl.rendersPlacements = false
+        impl.makeTxnInitServiceOverride = { tagId, _ in
+            TxnInitService(
+                environment: .Prod,
+                accountId: tagId,
+                sdkVersion: "5.2.2",
+                layoutSchemaVersion: "1.0",
+                httpClient: initClient
+            )
+        }
+        let failed = expectation(description: "timeout fires after remaining 0.15 s budget")
+        let queuedOptions = RoktPlacementOptions(timestamp: 1_700_000_007_150)
+
+        impl.initWith(roktTagId: "tag-cold-queue-partial", mParticleKitDetails: nil)
+        waitUntil({ initClient.requestCount == 1 }, timeout: 5)
+
+        impl.execute(
+            viewName: "checkout",
+            attributes: [:],
+            config: nil,
+            placementOptions: queuedOptions
+        ) { event in
+            if event is RoktEvent.PlacementFailure { failed.fulfill() }
+        }
+        wait(for: [failed], timeout: 1.5)
+    }
 }

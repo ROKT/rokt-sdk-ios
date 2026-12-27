@@ -36,7 +36,12 @@ class RoktInternalImplementation {
     static let apiSetPrivacyControlCode = "[API_SET_PRIVACY_CONTROL]"
     private static let maxPendingApiLogs = 10
     private static let initFailedError = "INIT_FAILED"
+    private static let initInProgressError = "INIT_IN_PROGRESS"
+    private static let initTimeoutError = "INIT_WAIT_TIMEOUT"
+    private static let executeInProgressError = "EXECUTE_IN_PROGRESS"
+    private static let pageChangedError = "PAGE_CHANGED"
     private static let fontFailedError = "FONT_FAILED"
+    private static let initWaitDefaultTimeoutSeconds: TimeInterval = 3
     private static let trackingConsentError = "tracking consent not authorised"
     // A failed init is tried again after these waits: a quick one to ride out a blip, then longer ones, so an app
     // that starts without a usable network (a tunnel, a lift, a weak signal) recovers by itself instead of staying
@@ -95,6 +100,37 @@ class RoktInternalImplementation {
     private var activeInitEpisode: InitEpisode?
     private var lastInitGeneration = 0
     private var lastWaitingRetryToken = 0
+    private struct PendingInitExecute {
+        let id: UUID
+        let tagId: String?
+        let initGeneration: Int
+        let expectedSessionGeneration: UInt64?
+        let currentSessionGeneration: UInt64
+        let viewName: String?
+        let attributes: [String: String]
+        let placements: [String: RoktEmbeddedView]?
+        let config: RoktConfig?
+        let placementOptions: RoktPlacementOptions?
+        let onRoktEvent: ((RoktEvent) -> Void)?
+        let swiftUiLayout: LayoutLoader?
+        let swiftUiLayoutIsReplaceable: Bool
+        let deadline: Date
+        let hadCapturedPage: Bool
+        weak var capturedTopViewController: UIViewController?
+        let timeoutWorkItem: DispatchWorkItem
+    }
+    private enum InitWaitEnqueueResult {
+        case queued
+        case initializedNow
+        case notWaiting
+        case timedOut
+        case duplicateHeld
+    }
+    private let pendingInitExecutesLock = NSLock()
+    private var pendingInitExecutes: [PendingInitExecute] = []
+    internal var initWaitTimeoutSeconds: TimeInterval = initWaitDefaultTimeoutSeconds
+    internal var currentTopViewControllerProvider: () -> UIViewController? = { UIApplication.topViewController() }
+    internal var currentDateProvider: () -> Date = { Date() }
     let sessionManager: SessionManager
     var attributes = [String: String]()
     var isInitialized = false
@@ -1225,6 +1261,7 @@ class RoktInternalImplementation {
             _sessionGeneration &+= 1
             executeIdleObservers.removeAll()
         }
+        cancelPendingInitExecutes()
         notifyPlacementPageStoreInvalidation()
     }
 
@@ -1904,10 +1941,13 @@ class RoktInternalImplementation {
         RoktLogger.shared.info("Initialization complete - success: \(self.isInitialized)")
         self.sendEventToGlobalListeners(RoktEvent.InitComplete(success: self.isInitialized))
 
-        // Replay any execute that arrived before init finished.
+        // Replay any execute that arrived before init finished so it cannot touch a queued call's state.
         if let page = pendingPayload {
             showNow(payload: page)
         }
+
+        // Replay any execute calls that arrived while init was in flight.
+        replayPendingInitExecutes(forTagId: roktTagId, initGeneration: generation)
 
         // Replay event batches that failed to send in a previous session.
         replayPendingTxnEvents()
@@ -1939,6 +1979,11 @@ class RoktInternalImplementation {
             statusCode: statusCode,
             initStartTime: initStartTime,
             generation: generation
+        )
+        // Waiting calls get one PlacementFailure when the first init attempt fails, even if a retry is scheduled.
+        failPendingInitExecutes(
+            matchingInitGeneration: generation,
+            reason: isInitFailedForFont ? Self.fontFailedError : Self.initFailedError
         )
         // While a retry is waiting, init has not failed yet: listeners hear nothing and nothing is reported, and a
         // later success reports `true` on its own. Only when init has given up is the failure announced and reported.
@@ -2015,6 +2060,257 @@ class RoktInternalImplementation {
         initEpisodeLock.lock()
         defer { initEpisodeLock.unlock() }
         return activeInitEpisode?.generation == generation
+    }
+
+    private func activeInitInFlight() -> (generation: Int, tagId: String)? {
+        initEpisodeLock.lock()
+        defer { initEpisodeLock.unlock() }
+        guard let episode = activeInitEpisode, episode.requestInFlight else { return nil }
+        return (generation: episode.generation, tagId: episode.tagId)
+    }
+
+    private func isInitRequestInFlight() -> Bool {
+        activeInitInFlight() != nil
+    }
+
+    private func notInitializedDiagnosticReason(isBusy: Bool = false) -> String {
+        if isBusy { return Self.executeInProgressError }
+        if isInitFailedForFont { return Self.fontFailedError }
+        if isInitRequestInFlight() { return Self.initInProgressError }
+        return Self.initFailedError
+    }
+
+    private func emitPreExecuteFailure(
+        viewName: String?,
+        onRoktEvent: ((RoktEvent) -> Void)?,
+        reason: String
+    ) {
+        let hideEvent = RoktEvent.HideLoadingIndicator()
+        let failEvent = RoktEvent.PlacementFailure(identifier: nil)
+        onRoktEvent?(hideEvent)
+        sentEventToListeners(viewName: viewName, roktEvent: hideEvent)
+        onRoktEvent?(failEvent)
+        sentEventToListeners(viewName: viewName, roktEvent: failEvent)
+        RoktAPIHelper.sendDiagnostics(
+            message: Self.notInitializedDiagnosticCode,
+            callStack: reason,
+            severity: .info
+        )
+    }
+
+    private func remainingInitWaitTimeout(placementOptions: RoktPlacementOptions?, now: Date? = nil) -> TimeInterval {
+        let timeout = initWaitTimeoutSeconds
+        guard let timestampMs = placementOptions?.jointSdkSelectPlacements, timestampMs > 0 else {
+            return timeout
+        }
+        let callDate = Date(timeIntervalSince1970: Double(timestampMs)/1000.0)
+        let current = now ?? currentDateProvider()
+        let elapsed = max(0, current.timeIntervalSince(callDate))
+        return max(0, timeout - elapsed)
+    }
+
+    private func captureTopViewController() -> UIViewController? {
+        guard Thread.isMainThread else { return nil }
+        return currentTopViewControllerProvider()
+    }
+
+    private func isCapturedPageStillActive(_ item: PendingInitExecute, checkCurrentViewController: Bool = true) -> Bool {
+        guard item.hadCapturedPage else { return true }
+        guard let captured = item.capturedTopViewController else { return false }
+        guard checkCurrentViewController else { return true }
+        guard let current = captureTopViewController() else { return false }
+        return current === captured
+    }
+
+    private func enqueueIfInitInFlight(
+        viewName: String?,
+        attributes: [String: String],
+        placements: [String: RoktEmbeddedView]?,
+        config: RoktConfig?,
+        placementOptions: RoktPlacementOptions?,
+        expectedSessionGeneration: UInt64?,
+        onRoktEvent: ((RoktEvent) -> Void)?,
+        swiftUiLayout: LayoutLoader?,
+        swiftUiLayoutIsReplaceable: Bool
+    ) -> InitWaitEnqueueResult {
+        guard let inFlight = activeInitInFlight() else {
+            return isInitialized ? .initializedNow : .notWaiting
+        }
+        let initGeneration = inFlight.generation
+        let now = currentDateProvider()
+        let remainingTimeout = remainingInitWaitTimeout(placementOptions: placementOptions, now: now)
+        guard remainingTimeout > 0 else {
+            return .timedOut
+        }
+        let deadline = now.addingTimeInterval(remainingTimeout)
+        let capturedVC = captureTopViewController()
+        let id = UUID()
+        let timeoutWorkItem = DispatchWorkItem { [weak self] in
+            self?.failPendingInitExecute(id: id, reason: Self.initTimeoutError)
+        }
+        let item = PendingInitExecute(
+            id: id,
+            tagId: inFlight.tagId,
+            initGeneration: initGeneration,
+            expectedSessionGeneration: expectedSessionGeneration,
+            currentSessionGeneration: sessionGeneration,
+            viewName: viewName,
+            attributes: attributes,
+            placements: placements,
+            config: config,
+            placementOptions: placementOptions,
+            onRoktEvent: onRoktEvent,
+            swiftUiLayout: swiftUiLayout,
+            swiftUiLayoutIsReplaceable: swiftUiLayoutIsReplaceable,
+            deadline: deadline,
+            hadCapturedPage: capturedVC != nil,
+            capturedTopViewController: capturedVC,
+            timeoutWorkItem: timeoutWorkItem
+        )
+        var staleItemsToFail: [PendingInitExecute] = []
+        let duplicateHeld: Bool = pendingInitExecutesLock.withLock {
+            if !pendingInitExecutes.isEmpty {
+                let onMain = Thread.isMainThread
+                var active: [PendingInitExecute] = []
+                for existing in pendingInitExecutes {
+                    if isCapturedPageStillActive(existing, checkCurrentViewController: onMain) {
+                        active.append(existing)
+                    } else {
+                        staleItemsToFail.append(existing)
+                    }
+                }
+                if !active.isEmpty {
+                    pendingInitExecutes = active
+                    return true
+                }
+            }
+            pendingInitExecutes = [item]
+            return false
+        }
+        for stale in staleItemsToFail {
+            stale.timeoutWorkItem.cancel()
+            emitPreExecuteFailure(viewName: stale.viewName, onRoktEvent: stale.onRoktEvent, reason: Self.pageChangedError)
+        }
+        if duplicateHeld {
+            return .duplicateHeld
+        }
+        if item.currentSessionGeneration != sessionGeneration || !isCurrentInitGeneration(initGeneration) {
+            guard let removed = removePendingInitExecute(id: id) else {
+                // Already drained by handleInitSuccess, handleInitFailure, or session reset.
+                return .queued
+            }
+            removed.timeoutWorkItem.cancel()
+            if item.currentSessionGeneration != sessionGeneration || roktTagId != inFlight.tagId {
+                return .queued
+            }
+            return isInitialized ? .initializedNow : .notWaiting
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + remainingTimeout, execute: timeoutWorkItem)
+        RoktLogger.shared.info("Init in progress; queueing execute for up to \(remainingTimeout)s")
+        return .queued
+    }
+
+    private func removePendingInitExecute(id: UUID) -> PendingInitExecute? {
+        pendingInitExecutesLock.withLock {
+            guard let index = pendingInitExecutes.firstIndex(where: { $0.id == id }) else {
+                return nil
+            }
+            return pendingInitExecutes.remove(at: index)
+        }
+    }
+
+    private func drainPendingInitExecutes(matchingInitGeneration initGeneration: Int) -> [PendingInitExecute] {
+        pendingInitExecutesLock.withLock {
+            var matched: [PendingInitExecute] = []
+            var remaining: [PendingInitExecute] = []
+            for item in pendingInitExecutes {
+                if item.initGeneration == initGeneration {
+                    matched.append(item)
+                } else {
+                    remaining.append(item)
+                }
+            }
+            pendingInitExecutes = remaining
+            return matched
+        }
+    }
+
+    private func replayPendingInitExecutes(forTagId tagId: String?, initGeneration: Int) {
+        let pending = drainPendingInitExecutes(matchingInitGeneration: initGeneration)
+        for item in pending {
+            item.timeoutWorkItem.cancel()
+            guard item.tagId == tagId,
+                  item.currentSessionGeneration == sessionGeneration,
+                  item.expectedSessionGeneration == nil || item.expectedSessionGeneration == sessionGeneration else {
+                continue
+            }
+            let checkAndReplay: () -> Void = { [weak self] in
+                guard let self else { return }
+                guard item.tagId == self.roktTagId,
+                      item.currentSessionGeneration == self.sessionGeneration,
+                      item.expectedSessionGeneration == nil || item.expectedSessionGeneration == self.sessionGeneration else {
+                    return
+                }
+                if self.currentDateProvider() >= item.deadline {
+                    RoktLogger.shared.warning("Cold-start wait budget expired before replay; failing queued execute")
+                    self.emitPreExecuteFailure(
+                        viewName: item.viewName,
+                        onRoktEvent: item.onRoktEvent,
+                        reason: Self.initTimeoutError
+                    )
+                    return
+                }
+                if !self.isCapturedPageStillActive(item) {
+                    RoktLogger.shared.warning("Page changed while waiting for SDK initialization; dropping queued execute")
+                    self.emitPreExecuteFailure(
+                        viewName: item.viewName,
+                        onRoktEvent: item.onRoktEvent,
+                        reason: Self.pageChangedError
+                    )
+                    return
+                }
+                self.lastExecuteAccepted = false
+                self.performExecute(
+                    viewName: item.viewName,
+                    attributes: item.attributes,
+                    placements: item.placements,
+                    config: item.config,
+                    placementOptions: item.placementOptions,
+                    onRoktEvent: item.onRoktEvent,
+                    expectedSessionGeneration: item.expectedSessionGeneration,
+                    swiftUiLayout: item.swiftUiLayout,
+                    swiftUiLayoutIsReplaceable: item.swiftUiLayoutIsReplaceable
+                )
+            }
+            if !item.hadCapturedPage || Thread.isMainThread {
+                checkAndReplay()
+            } else {
+                DispatchQueue.main.async(execute: checkAndReplay)
+            }
+        }
+    }
+
+    private func failPendingInitExecutes(matchingInitGeneration initGeneration: Int, reason: String) {
+        let pending = drainPendingInitExecutes(matchingInitGeneration: initGeneration)
+        for item in pending {
+            item.timeoutWorkItem.cancel()
+            emitPreExecuteFailure(viewName: item.viewName, onRoktEvent: item.onRoktEvent, reason: reason)
+        }
+    }
+
+    private func failPendingInitExecute(id: UUID, reason: String) {
+        guard let item = removePendingInitExecute(id: id) else { return }
+        RoktLogger.shared.warning("Timed out waiting for SDK initialization; failing queued execute")
+        emitPreExecuteFailure(viewName: item.viewName, onRoktEvent: item.onRoktEvent, reason: reason)
+    }
+
+    private func cancelPendingInitExecutes() {
+        let pending: [PendingInitExecute] = pendingInitExecutesLock.withLock {
+            let drained = pendingInitExecutes
+            pendingInitExecutes.removeAll()
+            return drained
+        }
+        pending.forEach { $0.timeoutWorkItem.cancel() }
     }
 
     // Records that an attempt failed and a retry is now waiting. Returns the token that identifies that retry and its
@@ -2243,7 +2539,9 @@ class RoktInternalImplementation {
         config: RoktConfig?,
         placementOptions: RoktPlacementOptions? = nil,
         onRoktEvent: ((RoktEvent) -> Void)? = nil,
-        expectedSessionGeneration: UInt64?
+        expectedSessionGeneration: UInt64?,
+        swiftUiLayout: LayoutLoader? = nil,
+        swiftUiLayoutIsReplaceable: Bool = true
     ) {
         let composedEventHandler: (RoktEvent) -> Void = { event in
             onRoktEvent?(event)
@@ -2253,11 +2551,11 @@ class RoktInternalImplementation {
         // Generate a unique selectionId for this execute call
         let selectionId = UUID().uuidString
 
-        func preExecuteFailureHandler() {
+        func preExecuteFailureHandler(reason: String? = nil) {
             composedEventHandler(RoktEvent.HideLoadingIndicator())
             composedEventHandler(RoktEvent.PlacementFailure(identifier: nil))
             RoktAPIHelper.sendDiagnostics(message: Self.notInitializedDiagnosticCode,
-                                          callStack: isInitFailedForFont ? Self.fontFailedError : Self.initFailedError,
+                                          callStack: reason ?? notInitializedDiagnosticReason(),
                                           severity: .info)
         }
 
@@ -2278,13 +2576,48 @@ class RoktInternalImplementation {
                 timestamp: placementOptions.jointSdkSelectPlacements
             )
         }
-        if isExecuting || !isInitialized {
-            RoktLogger.shared.warning("Execute called while already running or SDK not initialized")
-            preExecuteFailureHandler()
-            return
-        }
         if let expectedSessionGeneration, expectedSessionGeneration != sessionGeneration {
             return
+        }
+        if isExecuting {
+            RoktLogger.shared.warning("Execute called while already running")
+            preExecuteFailureHandler(reason: Self.executeInProgressError)
+            return
+        }
+        if !isInitialized {
+            switch enqueueIfInitInFlight(
+                viewName: viewName,
+                attributes: attributes,
+                placements: placements,
+                config: config,
+                placementOptions: placementOptions,
+                expectedSessionGeneration: expectedSessionGeneration,
+                onRoktEvent: onRoktEvent,
+                swiftUiLayout: swiftUiLayout,
+                swiftUiLayoutIsReplaceable: swiftUiLayoutIsReplaceable
+            ) {
+            case .queued:
+                lastExecuteAccepted = true
+                return
+            case .initializedNow:
+                if isExecuting {
+                    RoktLogger.shared.warning("Execute called while already running")
+                    preExecuteFailureHandler(reason: Self.executeInProgressError)
+                    return
+                }
+            case .timedOut:
+                RoktLogger.shared.warning("Cold-start wait budget already expired before SDK initialized")
+                preExecuteFailureHandler(reason: Self.initTimeoutError)
+                return
+            case .duplicateHeld:
+                RoktLogger.shared.warning("Execute called while another cold-start execute is held")
+                preExecuteFailureHandler(reason: Self.executeInProgressError)
+                return
+            case .notWaiting:
+                RoktLogger.shared.warning("Execute called while SDK not initialized")
+                preExecuteFailureHandler(reason: notInitializedDiagnosticReason())
+                return
+            }
         }
         // Latched once per execute, after the guard so a rejected call does not consume it. It gates
         // the experience response read; view state is only restored along with a response read from
@@ -2319,6 +2652,10 @@ class RoktInternalImplementation {
 
         isExecuting = true
         self.placements = placements
+        if let swiftUiLayout {
+            _swiftUiExecuteLayout = swiftUiLayout
+            _swiftUiExecuteLayoutIsReplaceable = swiftUiLayoutIsReplaceable
+        }
         let startDate = Date()
         if let tagId = roktTagId {
             lastExecuteAccepted = true
@@ -2473,7 +2810,7 @@ class RoktInternalImplementation {
             _swiftUiExecuteLayoutIsReplaceable = true
             composedEventHandler(RoktEvent.PlacementFailure(identifier: nil))
             RoktAPIHelper.sendDiagnostics(message: Self.notInitializedDiagnosticCode,
-                                          callStack: isInitFailedForFont ? Self.fontFailedError : Self.initFailedError,
+                                          callStack: notInitializedDiagnosticReason(),
                                           severity: .info)
             notifyExecuteIdleObservers()
         }
@@ -2708,7 +3045,9 @@ class RoktInternalImplementation {
             onRoktEvent: { roktEvent in
                 onRoktEvent?(roktEvent)
             },
-            expectedSessionGeneration: expectedSessionGeneration
+            expectedSessionGeneration: expectedSessionGeneration,
+            swiftUiLayout: layout,
+            swiftUiLayoutIsReplaceable: replaceInFlightLayout
         )
         if !lastExecuteAccepted {
             _swiftUiExecuteLayout = nil
@@ -2752,7 +3091,7 @@ class RoktInternalImplementation {
             RoktLogger.shared.warning("PlacementPageStore execute called while SDK not initialized")
             RoktAPIHelper.sendDiagnostics(
                 message: Self.notInitializedDiagnosticCode,
-                callStack: isInitFailedForFont ? Self.fontFailedError : Self.initFailedError,
+                callStack: notInitializedDiagnosticReason(),
                 severity: .info
             )
             completion(.failure(.transient, emitFailureEvent: true))

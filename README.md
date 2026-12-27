@@ -117,7 +117,7 @@ Replace `identifier` in the above snippet with your configured view name.
 
 **Important:** Before launching in production, remove `"sandbox": "true"`. The [sandbox environment](https://docs.rokt.com/developers/integration-guides/ios/reference/sandbox-integration/) is intended for acceptance testing, meaning that while it follows the production configuration, it does not charge advertisers or generate revenue.
 
-Finally, call this function in **any subsequent view** where the placement needs to be shown. Placement will not appear when called in the first view of the application as initialization requires time.
+Calls made while SDK initialization is in flight wait up to 3 seconds (counted from when the app makes the call, including any mParticle queue time) and run once initialization succeeds. If the active screen is known at call time and changes before initialization finishes, the call is dropped with `PlacementFailure`; if unknown at call time, the call is kept up to the 3-second limit. Duplicate calls while one is held fail with `PlacementFailure` instead of showing two offers. If initialization fails or times out, the call emits `PlacementFailure`. Calling `clearSession()` cancels any queued cold-start call. No new public API is added; diagnostic reasons remain internal under `[NOT_INITIALIZED]`.
 
 To test your integration with embedded placement, [view steps here](https://docs.rokt.com/developers/integration-guides/ios/how-to/adding-a-placement#embedded-placements)
 
